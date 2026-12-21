@@ -1,225 +1,198 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>USB MIDI SysEx 吞吐测试探针</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>T2622 · USB Bulk 测速</title>
   <style>
     * { box-sizing: border-box; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #0f172a;
-      color: #e2e8f0;
       margin: 0;
-      padding: 16px;
-      line-height: 1.5;
+      background: #edf3f3;
+      color: #142d34;
+      font: 16px/1.6 Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
-    h1 { font-size: 18px; margin: 0 0 12px; color: #38bdf8; }
-    .card {
-      background: #1e293b;
-      border-radius: 10px;
-      padding: 14px;
-      margin-bottom: 12px;
-      border: 1px solid #334155;
+    main { width: min(100% - 32px, 480px); margin: clamp(28px, 9vh, 96px) auto; }
+    header { display: flex; align-items: center; justify-content: space-between; }
+    h1 { font-size: clamp(22px, 6vw, 28px); letter-spacing: -.035em; margin: 0; }
+    header span, dt, small { color: #506870; font-size: 14px; }
+    section {
+      margin: 18px 0;
+      padding: clamp(18px, 5vw, 28px);
+      border: 1px solid #d9e3e4;
+      border-radius: 18px;
+      background: white;
+      box-shadow: 0 8px 30px #183f4c09;
     }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .meter { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+    strong, dd { font-variant-numeric: tabular-nums; }
+    strong { font-size: clamp(30px, 9vw, 42px); line-height: 1.3; letter-spacing: -.04em; }
+    progress { width: 100%; height: 10px; border: 0; background: #e0ebeb; border-radius: 10px; }
+    progress::-webkit-progress-bar { background: #e0ebeb; border-radius: 10px; }
+    progress::-webkit-progress-value { background: #008572; border-radius: 10px; }
+    dl { display: grid; grid-template-columns: 1.25fr 1fr; margin: 20px 0; }
+    dd { margin: 0; font-weight: 600; }
     button {
-      flex: 1;
-      min-width: 120px;
-      padding: 12px;
-      font-size: 15px;
-      font-weight: 600;
-      border: none;
-      border-radius: 8px;
-      cursor: pointer;
+      width: 100%; color: white; background: #006958; font: inherit;
+      font-weight: 600; border: 0; border-radius: 10px; padding: 13px; cursor: pointer;
     }
-    #btnConnect { background: #0284c7; color: #fff; }
-    #btnReset { background: #475569; color: #fff; }
-    .grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-    }
-    .stat {
-      background: #0f172a;
-      padding: 10px;
-      border-radius: 8px;
-      border: 1px solid #334155;
-    }
-    .stat .label { font-size: 12px; color: #94a3b8; }
-    .stat .val { font-size: 20px; font-weight: 700; color: #f8fafc; margin-top: 2px; word-break: break-all; }
-    .stat .val.highlight { color: #4ade80; }
-    .stat .val.warn { color: #fbbf24; }
-    #status { font-size: 13px; color: #94a3b8; margin-top: 8px; }
-    #ports { font-size: 13px; color: #cbd5e1; white-space: pre-wrap; margin: 6px 0 0; }
+    button:disabled { cursor: default; background: #60767a; }
+    #status { margin: 0; color: #385761; overflow-wrap: anywhere; }
+    #status[data-state="error"] { color: #a3331f; }
+    #status[data-state="pass"] { color: #006958; font-weight: 600; }
+    #digest { font: 14px/1.6 "IBM Plex Mono", monospace; overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
-  <h1>USB MIDI SysEx 吞吐测试探针</h1>
+<main>
+  <header><h1>USB Bulk 测速</h1><span>T2622</span></header>
+  <section aria-label="接收进度">
+    <div class="meter"><strong id="count">0</strong><small>/ 14,400,000 字节</small></div>
+    <progress id="progress" max="14400000" value="0" aria-label="已接收"></progress>
+    <dl>
+      <div><dt>平均速度</dt><dd id="rate">—</dd></div>
+      <div><dt>接收用时</dt><dd id="time">—</dd></div>
+    </dl>
+    <button type="button" id="run" disabled>选择耳机并测速</button>
+  </section>
+  <p id="status" role="status">正在检查 WebUSB…</p>
+  <p id="digest" hidden></p>
+</main>
+<script>
+const button = document.querySelector('#run')
+const statusLine = document.querySelector('#status')
+const progress = document.querySelector('#progress')
+const count = document.querySelector('#count')
+const rate = document.querySelector('#rate')
+const time = document.querySelector('#time')
+const digest = document.querySelector('#digest')
+const expected = '47997a0a5457549c0d627ea2df3ab88f00d13a4c0a455b185b6f3b0085330535'
+const format = new Intl.NumberFormat('zh-CN')
 
-  <div class="card">
-    <div class="row">
-      <button id="btnConnect">1. 请求 MIDI (SysEx) 权限</button>
-      <button id="btnReset">清零计数器</button>
-    </div>
-    <div id="status">状态：未初始化（需在 HTTPS 下使用 Android Chrome 打开）</div>
-    <pre id="ports">已识别输入端口：无</pre>
-  </div>
+function report(message, state = '') {
+  statusLine.textContent = message
+  statusLine.dataset.state = state
+}
 
-  <div class="card">
-    <div class="grid">
-      <div class="stat">
-        <div class="label">总接收字节 (Bytes)</div>
-        <div class="val highlight" id="vBytes">0</div>
-      </div>
-      <div class="stat">
-        <div class="label">完整 SysEx 包数</div>
-        <div class="val" id="vSysex">0</div>
-      </div>
-      <div class="stat">
-        <div class="label">SysEx 速率 (KB/s)</div>
-        <div class="val highlight" id="vRawRate">0.0</div>
-      </div>
-      <div class="stat">
-        <div class="label">折算 Opus 净速率 (×7/8)</div>
-        <div class="val highlight" id="vOpusRate">0.0</div>
-      </div>
-      <div class="stat">
-        <div class="label">收包耗时 (s)</div>
-        <div class="val" id="vElapsed">0.00</div>
-      </div>
-      <div class="stat">
-        <div class="label">单包长度 Min ~ Max</div>
-        <div class="val" id="vLen">-</div>
-      </div>
-      <div class="stat">
-        <div class="label">非标准/残缺包数</div>
-        <div class="val warn" id="vOther">0</div>
-      </div>
-      <div class="stat">
-        <div class="label">总回调次数</div>
-        <div class="val" id="vMsgs">0</div>
-      </div>
-    </div>
-  </div>
+function showProgress(received, elapsed) {
+  progress.value = received
+  count.textContent = format.format(received)
+  rate.textContent = elapsed ? format.format(Math.round(received / elapsed)) + ' B/s' : '—'
+  time.textContent = elapsed ? elapsed.toFixed(3) + ' 秒' : '—'
+}
 
-  <script>
-    let midiAccess = null;
-    let totalBytes = 0;
-    let msgCount = 0;
-    let sysexCount = 0;
-    let otherCount = 0;
-    let minLen = Infinity;
-    let maxLen = 0;
-    let firstTs = 0;
-    let lastTs = 0;
-    let dirty = false;
+function matchesVendor(iface) {
+  const alt = iface.alternate
+  if (alt.alternateSetting !== 0 || alt.interfaceClass !== 0xff ||
+      alt.interfaceSubclass !== 0x26 || alt.interfaceProtocol !== 1) {
+    return false
+  }
+  return ['in', 'out'].every(direction => alt.endpoints.some(ep =>
+    ep.direction === direction && ep.type === 'bulk' &&
+    ep.endpointNumber === 1 && ep.packetSize === 64))
+}
 
-    const elStatus = document.getElementById('status');
-    const elPorts = document.getElementById('ports');
-    const elBytes = document.getElementById('vBytes');
-    const elSysex = document.getElementById('vSysex');
-    const elRawRate = document.getElementById('vRawRate');
-    const elOpusRate = document.getElementById('vOpusRate');
-    const elElapsed = document.getElementById('vElapsed');
-    const elLen = document.getElementById('vLen');
-    const elOther = document.getElementById('vOther');
-    const elMsgs = document.getElementById('vMsgs');
+async function timed(transfer) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('15 秒无响应')), 15000)
+  })
+  try {
+    return await Promise.race([transfer, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
-    // 高频收包回调：只做纯数值累加，绝不操作 DOM
-    function onMidiMessage(e) {
-      const d = e.data;
-      if (!d || d.length === 0) return;
+async function download(device) {
+  const bytes = new Uint8Array(progress.max)
+  let received = 0
+  report('正在向 EP1 OUT 发送 GET')
+  const start = performance.now()
+  const sent = await timed(device.transferOut(1, new TextEncoder().encode('GET\n')))
+  if (sent.status !== 'ok' || sent.bytesWritten !== 4) {
+    throw new Error('命令发送失败，状态 ' + sent.status)
+  }
 
-      const now = performance.now();
-      if (firstTs === 0) firstTs = now;
-      lastTs = now;
-
-      const len = d.length;
-      totalBytes += len;
-      msgCount++;
-
-      if (d[0] === 0xF0 && d[len - 1] === 0xF7) {
-        sysexCount++;
-      } else {
-        otherCount++;
+  report('正在读取 EP1 IN，请保持页面在前台。')
+  let lastUpdate = start
+  try {
+    while (received < bytes.length) {
+      const size = Math.min(16000, bytes.length - received)
+      const reply = await timed(device.transferIn(1, size))
+      const data = reply.data
+      if (reply.status !== 'ok' || !data?.byteLength || data.byteLength > size) {
+        throw new Error('读取异常，状态 ' + reply.status + '，长度 ' + (data?.byteLength ?? 0))
       }
-
-      if (len < minLen) minLen = len;
-      if (len > maxLen) maxLen = len;
-      dirty = true;
-    }
-
-    function bindInputs() {
-      if (!midiAccess) return;
-      const lines = [];
-      for (const input of midiAccess.inputs.values()) {
-        input.onmidimessage = onMidiMessage;
-        lines.push(`• [${input.state}] ${input.name} (${input.manufacturer || 'Unknown'})`);
-      }
-      elPorts.textContent = lines.length
-        ? '已识别输入端口：\n' + lines.join('\n')
-        : '已识别输入端口：无（请插入耳机）';
-    }
-
-    function resetStats() {
-      totalBytes = 0;
-      msgCount = 0;
-      sysexCount = 0;
-      otherCount = 0;
-      minLen = Infinity;
-      maxLen = 0;
-      firstTs = 0;
-      lastTs = 0;
-      dirty = true;
-      renderStats();
-    }
-
-    function renderStats() {
-      if (!dirty) return;
-      dirty = false;
-
-      elBytes.textContent = totalBytes.toLocaleString();
-      elSysex.textContent = sysexCount.toLocaleString();
-      elOther.textContent = otherCount.toLocaleString();
-      elMsgs.textContent = msgCount.toLocaleString();
-      elLen.textContent = maxLen > 0 ? `${minLen} ~ ${maxLen}` : '-';
-
-      const elapsedSec = firstTs > 0 && lastTs > firstTs ? (lastTs - firstTs) / 1000 : 0;
-      elElapsed.textContent = elapsedSec.toFixed(2);
-
-      if (elapsedSec > 0.05) {
-        const rawKBs = (totalBytes / 1024) / elapsedSec;
-        const opusKBs = rawKBs * 0.875; // 扣除 7-to-8 bit 编码损耗
-        elRawRate.textContent = rawKBs.toFixed(1);
-        elOpusRate.textContent = opusKBs.toFixed(1);
-      } else {
-        elRawRate.textContent = '0.0';
-        elOpusRate.textContent = '0.0';
+      bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), received)
+      received += data.byteLength
+      const now = performance.now()
+      if (now - lastUpdate >= 200) {
+        showProgress(received, (now - start) / 1000)
+        lastUpdate = now
       }
     }
+  } finally {
+    showProgress(received, (performance.now() - start) / 1000)
+  }
 
-    // 200ms 节流刷新 UI
-    setInterval(renderStats, 200);
+  report('正在校验 SHA-256')
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+  digest.textContent = 'SHA-256 ' + actual
+  digest.hidden = false
+  if (actual !== expected) {
+    throw new Error('校验失败，收到的数据与测试文件不符。')
+  }
+  report('接收完成，SHA-256 校验通过。', 'pass')
+}
 
-    document.getElementById('btnReset').addEventListener('click', resetStats);
+button.onclick = async () => {
+  button.disabled = true
+  digest.hidden = true
+  showProgress(0, 0)
+  let device
+  try {
+    report('请选择耳机并允许 USB 访问。')
+    device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
+    report('正在打开设备')
+    await device.open()
+    if (!device.configuration) await device.selectConfiguration(1)
 
-    document.getElementById('btnConnect').addEventListener('click', async () => {
-      if (!navigator.requestMIDIAccess) {
-        elStatus.textContent = '错误：当前浏览器不支持 Web MIDI，或未在 HTTPS 下打开。';
-        return;
-      }
+    const interfaces = device.configuration.interfaces
+    const vendor = interfaces.find(matchesVendor)
+    if (!vendor) {
+      const ecm = interfaces.some(({ alternate }) =>
+        alternate.interfaceClass === 2 && alternate.interfaceSubclass === 6)
+      report((ecm ? '检测到 ECM 网卡。' : '') + '请切换到含 FF/26/01 和 EP1 双向 Bulk 的测试固件。', 'error')
+      return
+    }
+    report('正在申请 Vendor 接口 ' + vendor.interfaceNumber)
+    await device.claimInterface(vendor.interfaceNumber)
+    await download(device)
+  } catch (error) {
+    report(statusLine.textContent + ' ' + error.name + ' ' + error.message, 'error')
+  } finally {
+    if (device?.opened) {
       try {
-        midiAccess = await navigator.requestMIDIAccess({ sysex: true });
-        elStatus.textContent = '状态：已获取 MIDI (SysEx) 权限，等待数据...';
-        bindInputs();
-        midiAccess.onstatechange = () => {
-          bindInputs();
-        };
-      } catch (err) {
-        elStatus.textContent = '权限申请失败：' + err.message;
+        await device.close()
+      } catch (error) {
+        report(statusLine.textContent + ' 关闭设备失败 ' + error.message, 'error')
       }
-    });
-  </script>
+    }
+    button.disabled = false
+  }
+}
+
+if (!window.isSecureContext) {
+  report('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开测试页。', 'error')
+} else if (!navigator.usb) {
+  report('当前浏览器未提供 WebUSB。请使用支持 WebUSB 的 Chrome，或改用 Termux 脚本。', 'error')
+} else {
+  report('WebUSB 可用。耳机切换到 BULK 模式后即可开始。')
+  button.disabled = false
+}
+</script>
 </body>
 </html>
