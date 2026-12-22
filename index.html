@@ -80,6 +80,8 @@ const time = document.querySelector('#time')
 const digest = document.querySelector('#digest')
 const expected = '47997a0a5457549c0d627ea2df3ab88f00d13a4c0a455b185b6f3b0085330535'
 const format = new Intl.NumberFormat('zh-CN')
+const transferSize = 16000
+let temporaryRecording
 
 function report(message, state = '') {
   statusLine.textContent = message
@@ -116,7 +118,7 @@ async function timed(transfer) {
   }
 }
 
-function crc32(bytes) {
+const crcTable = (() => {
   const table = new Uint32Array(256)
   for (let n = 0; n < table.length; n++) {
     let value = n
@@ -125,11 +127,82 @@ function crc32(bytes) {
     }
     table[n] = value
   }
-  let crc = 0xffffffff
+  return table
+})()
+
+function updateCrc32(crc, bytes) {
   for (let i = 0; i < bytes.length; i++) {
-    crc = (crc >>> 8) ^ table[(crc ^ bytes[i]) & 0xff]
+    crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 0xff]
   }
-  return (crc ^ 0xffffffff) >>> 0
+  return crc
+}
+
+// GET returns whole 64-byte packets, exactly one SHA-256 block each.
+// Process them in place so the offline test page needs no full-file copy.
+function testDataSha256() {
+  const state = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  ])
+  const constants = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ])
+  const words = new Uint32Array(64)
+  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits))
+
+  function update(data) {
+    if (data.byteLength % 64) throw new Error('合成数据包长度无效。')
+    for (let offset = 0; offset < data.byteLength; offset += 64) {
+      for (let i = 0; i < 16; i++) words[i] = data.getUint32(offset + i * 4)
+      for (let i = 16; i < 64; i++) {
+        const x = words[i - 15]
+        const y = words[i - 2]
+        const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3)
+        const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10)
+        words[i] = words[i - 16] + s0 + words[i - 7] + s1
+      }
+      let a = state[0], b = state[1], c = state[2], d = state[3]
+      let e = state[4], f = state[5], g = state[6], h = state[7]
+      for (let i = 0; i < 64; i++) {
+        const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
+        const choose = (e & f) ^ (~e & g)
+        const t1 = h + sum1 + choose + constants[i] + words[i]
+        const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
+        const majority = (a & b) ^ (a & c) ^ (b & c)
+        h = g
+        g = f
+        f = e
+        e = (d + t1) >>> 0
+        d = c
+        c = b
+        b = a
+        a = (t1 + sum0 + majority) >>> 0
+      }
+      state[0] += a
+      state[1] += b
+      state[2] += c
+      state[3] += d
+      state[4] += e
+      state[5] += f
+      state[6] += g
+      state[7] += h
+    }
+  }
+
+  function finish(byteLength) {
+    const padding = new DataView(new ArrayBuffer(64))
+    padding.setUint8(0, 0x80)
+    padding.setBigUint64(56, BigInt(byteLength) * 8n)
+    update(padding)
+    return Array.from(state, word => word.toString(16).padStart(8, '0')).join('')
+  }
+  return { update, finish }
 }
 
 async function recordingInfo(device) {
@@ -147,7 +220,46 @@ async function recordingInfo(device) {
   return { sn, size, crc: data.getUint32(16, true) }
 }
 
+async function prepareRecording() {
+  if (!navigator.storage?.getDirectory) {
+    throw new Error('录音接收需要浏览器临时文件支持，请使用新版 Chrome。')
+  }
+  const directory = await navigator.storage.getDirectory()
+  const name = 't2622-' + crypto.randomUUID() + '.tmp'
+  const handle = await directory.getFileHandle(name, { create: true })
+  temporaryRecording = { directory, name, handle }
+  temporaryRecording.writer = await handle.createWritable()
+  return temporaryRecording
+}
+
+async function discardRecording() {
+  if (save.hasAttribute('href')) URL.revokeObjectURL(save.href)
+  save.removeAttribute('href')
+  save.hidden = true
+  const temp = temporaryRecording
+  temporaryRecording = null
+  if (!temp) return
+  if (temp.writer) {
+    try {
+      await temp.writer.abort()
+    } catch {
+      // Failed writes can already have closed the stream.
+    }
+  }
+  try {
+    await temp.directory.removeEntry(temp.name)
+  } catch (error) {
+    if (error.name !== 'NotFoundError') console.warn('录音临时文件清理失败', error)
+  }
+}
+
 async function download(device, recording) {
+  // Prepare storage before REC starts the device's 15-second idle timer.
+  const temp = recording ? await prepareRecording() : null
+  const buffer = recording ? new Uint8Array(8 * transferSize) : null
+  const sha = recording ? null : testDataSha256()
+  let buffered = 0
+  let crc = 0xffffffff
   const command = recording ? 'REC\n' : 'GET\n'
   report(recording ? '正在读取录音信息。' : '正在请求合成数据。')
   const start = performance.now()
@@ -160,21 +272,32 @@ async function download(device, recording) {
   if (recording) file.textContent = '录音 SN ' + info.sn
   progress.max = info.size
   total.textContent = '/ ' + format.format(info.size) + ' 字节'
-  const bytes = new Uint8Array(info.size)
   let received = 0
   report('正在读取 EP1 IN，请保持页面在前台。')
   let lastUpdate = start
   try {
-    while (received < bytes.length) {
-      const size = Math.min(16000, bytes.length - received)
+    while (received < info.size) {
+      const size = Math.min(transferSize, info.size - received, recording ? buffer.length - buffered : transferSize)
       const reply = await timed(device.transferIn(1, size))
       const data = reply.data
       if (reply.status !== 'ok' || !data?.byteLength || data.byteLength > size ||
           (data.byteLength !== size && data.byteLength % 64 !== 0)) {
         throw new Error('读取异常，状态 ' + reply.status + '，长度 ' + (data?.byteLength ?? 0))
       }
-      bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), received)
       received += data.byteLength
+      if (recording) {
+        buffer.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), buffered)
+        buffered += data.byteLength
+        if (buffered === buffer.length || received === info.size) {
+          const batch = buffer.subarray(0, buffered)
+          crc = updateCrc32(crc, batch)
+          // Do not issue another IN or reuse the batch until storage accepts it.
+          await temp.writer.write(batch)
+          buffered = 0
+        }
+      } else {
+        sha.update(data)
+      }
       const now = performance.now()
       if (now - lastUpdate >= 200) {
         showProgress(received, (now - start) / 1000)
@@ -186,24 +309,28 @@ async function download(device, recording) {
   }
 
   if (recording) {
-    const crc = crc32(bytes)
-    const verified = performance.now()
+    crc = (crc ^ 0xffffffff) >>> 0
     const hex = value => value.toString(16).padStart(8, '0')
+    if (crc !== info.crc) {
+      throw new Error('CRC32 校验失败，接收值 ' + hex(crc) + '，录音索引值 ' + hex(info.crc))
+    }
+    await temp.writer.close()
+    temp.writer = null
+    const saved = await temp.handle.getFile()
+    if (saved.size !== info.size) throw new Error('临时文件长度与录音长度不符。')
+    const verified = performance.now()
     const seconds = (verified - start) / 1000
     digest.textContent = 'CRC32 ' + hex(crc) + ' · 响应头 ' + Math.round(ready - start) +
       ' ms · 含校验 ' + seconds.toFixed(3) + ' 秒，' + format.format(Math.round(received / seconds)) + ' B/s'
     digest.hidden = false
-    if (crc !== info.crc) throw new Error('CRC32 校验失败，录音索引值为 ' + hex(info.crc))
-    save.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
+    save.href = URL.createObjectURL(saved)
     save.download = 'record-' + info.sn + '.raw'
     save.textContent = '保存 ' + save.download
     save.hidden = false
     report('录音接收完成，CRC32 校验通过。', 'pass')
     return
   }
-  report('正在校验 SHA-256')
-  const hash = await crypto.subtle.digest('SHA-256', bytes)
-  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+  const actual = sha.finish(received)
   digest.textContent = 'SHA-256 ' + actual
   digest.hidden = false
   if (actual !== expected) {
@@ -215,9 +342,7 @@ async function download(device, recording) {
 async function run(recording) {
   button.disabled = true
   record.disabled = true
-  if (save.hasAttribute('href')) URL.revokeObjectURL(save.href)
-  save.removeAttribute('href')
-  save.hidden = true
+  const cleanup = discardRecording()
   file.textContent = recording ? '最新录音' : '合成数据'
   total.textContent = '字节'
   digest.hidden = true
@@ -226,6 +351,7 @@ async function run(recording) {
   try {
     report('请选择耳机并允许 USB 访问。')
     device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
+    await cleanup
     report('正在打开设备')
     await device.open()
     if (!device.configuration) await device.selectConfiguration(1)
@@ -242,7 +368,12 @@ async function run(recording) {
     await device.claimInterface(vendor.interfaceNumber)
     await download(device, recording)
   } catch (error) {
-    report(error.name === 'Error' ? error.message : error.name + ' ' + error.message, 'error')
+    await discardRecording()
+    if (error.name === 'QuotaExceededError') {
+      report('浏览器临时空间不足，请释放存储空间后重试。', 'error')
+    } else {
+      report(error.name === 'Error' ? error.message : error.name + ' ' + error.message, 'error')
+    }
   } finally {
     if (device?.opened) {
       try {
@@ -258,6 +389,9 @@ async function run(recording) {
 
 record.onclick = () => run(true)
 button.onclick = () => run(false)
+window.addEventListener('pagehide', event => {
+  if (!event.persisted) discardRecording()
+})
 
 if (!window.isSecureContext) {
   report('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开测试页。', 'error')
