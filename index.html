@@ -38,6 +38,10 @@
       font-weight: 600; border: 0; border-radius: 10px; padding: 13px; cursor: pointer;
     }
     button:disabled { cursor: default; background: #60767a; }
+    #run { margin-top: 10px; background: #e2efee; color: #175844; }
+    #run:disabled { opacity: .55; }
+    #save { color: #006958; font-weight: 600; }
+    #file { margin: 0 0 10px; }
     #status { margin: 0; color: #385761; overflow-wrap: anywhere; }
     #status[data-state="error"] { color: #a3331f; }
     #status[data-state="pass"] { color: #006958; font-weight: 600; }
@@ -48,19 +52,26 @@
 <main>
   <header><h1>USB Bulk 测速</h1><span>T2622</span></header>
   <section aria-label="接收进度">
-    <div class="meter"><strong id="count">0</strong><small>/ 14,400,000 字节</small></div>
+    <p id="file">最新录音</p>
+    <div class="meter"><strong id="count">0</strong><small id="total">字节</small></div>
     <progress id="progress" max="14400000" value="0" aria-label="已接收"></progress>
     <dl>
       <div><dt>平均速度</dt><dd id="rate">—</dd></div>
       <div><dt>接收用时</dt><dd id="time">—</dd></div>
     </dl>
-    <button type="button" id="run" disabled>选择耳机并测速</button>
+    <button type="button" id="record" disabled>接收最新录音并测速</button>
+    <button type="button" id="run" disabled>合成数据对照测速 · 14.4 MB</button>
   </section>
   <p id="status" role="status">正在检查 WebUSB…</p>
   <p id="digest" hidden></p>
+  <a id="save" hidden>保存录音</a>
 </main>
 <script>
 const button = document.querySelector('#run')
+const record = document.querySelector('#record')
+const file = document.querySelector('#file')
+const total = document.querySelector('#total')
+const save = document.querySelector('#save')
 const statusLine = document.querySelector('#status')
 const progress = document.querySelector('#progress')
 const count = document.querySelector('#count')
@@ -105,16 +116,52 @@ async function timed(transfer) {
   }
 }
 
-async function download(device) {
-  const bytes = new Uint8Array(progress.max)
-  let received = 0
-  report('正在向 EP1 OUT 发送 GET')
+function crc32(bytes) {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < table.length; n++) {
+    let value = n
+    for (let bit = 0; bit < 8; bit++) {
+      value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0)
+    }
+    table[n] = value
+  }
+  let crc = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (crc >>> 8) ^ table[(crc ^ bytes[i]) & 0xff]
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+async function recordingInfo(device) {
+  const { status, data } = await timed(device.transferIn(1, 64))
+  if (status !== 'ok' || data?.byteLength !== 64 || data.getUint32(0) !== 0x52445831) {
+    throw new Error('录音响应头无效，请确认固件版本。')
+  }
+  const error = data.getUint32(4, true)
+  if (error === 1) throw new Error('没有已保存的录音，请先录音并正常停止。')
+  if (error === 2) throw new Error('存储正忙，请结束录音或其他传输后再试。')
+  if (error) throw new Error('无法读取 SD0 录音，请检查串口日志。')
+  const sn = data.getUint32(8, true)
+  const size = data.getUint32(12, true)
+  if (!sn || !size) throw new Error('录音序号或长度无效。')
+  return { sn, size, crc: data.getUint32(16, true) }
+}
+
+async function download(device, recording) {
+  const command = recording ? 'REC\n' : 'GET\n'
+  report(recording ? '正在读取录音信息。' : '正在请求合成数据。')
   const start = performance.now()
-  const sent = await timed(device.transferOut(1, new TextEncoder().encode('GET\n')))
+  const sent = await timed(device.transferOut(1, new TextEncoder().encode(command)))
   if (sent.status !== 'ok' || sent.bytesWritten !== 4) {
     throw new Error('命令发送失败，状态 ' + sent.status)
   }
-
+  const info = recording ? await recordingInfo(device) : { size: 14400000 }
+  const ready = performance.now()
+  if (recording) file.textContent = '录音 SN ' + info.sn
+  progress.max = info.size
+  total.textContent = '/ ' + format.format(info.size) + ' 字节'
+  const bytes = new Uint8Array(info.size)
+  let received = 0
   report('正在读取 EP1 IN，请保持页面在前台。')
   let lastUpdate = start
   try {
@@ -122,7 +169,8 @@ async function download(device) {
       const size = Math.min(16000, bytes.length - received)
       const reply = await timed(device.transferIn(1, size))
       const data = reply.data
-      if (reply.status !== 'ok' || !data?.byteLength || data.byteLength > size) {
+      if (reply.status !== 'ok' || !data?.byteLength || data.byteLength > size ||
+          (data.byteLength !== size && data.byteLength % 64 !== 0)) {
         throw new Error('读取异常，状态 ' + reply.status + '，长度 ' + (data?.byteLength ?? 0))
       }
       bytes.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), received)
@@ -137,6 +185,22 @@ async function download(device) {
     showProgress(received, (performance.now() - start) / 1000)
   }
 
+  if (recording) {
+    const crc = crc32(bytes)
+    const verified = performance.now()
+    const hex = value => value.toString(16).padStart(8, '0')
+    const seconds = (verified - start) / 1000
+    digest.textContent = 'CRC32 ' + hex(crc) + ' · 响应头 ' + Math.round(ready - start) +
+      ' ms · 含校验 ' + seconds.toFixed(3) + ' 秒，' + format.format(Math.round(received / seconds)) + ' B/s'
+    digest.hidden = false
+    if (crc !== info.crc) throw new Error('CRC32 校验失败，录音索引值为 ' + hex(info.crc))
+    save.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }))
+    save.download = 'record-' + info.sn + '.raw'
+    save.textContent = '保存 ' + save.download
+    save.hidden = false
+    report('录音接收完成，CRC32 校验通过。', 'pass')
+    return
+  }
   report('正在校验 SHA-256')
   const hash = await crypto.subtle.digest('SHA-256', bytes)
   const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
@@ -148,8 +212,14 @@ async function download(device) {
   report('接收完成，SHA-256 校验通过。', 'pass')
 }
 
-button.onclick = async () => {
+async function run(recording) {
   button.disabled = true
+  record.disabled = true
+  if (save.hasAttribute('href')) URL.revokeObjectURL(save.href)
+  save.removeAttribute('href')
+  save.hidden = true
+  file.textContent = recording ? '最新录音' : '合成数据'
+  total.textContent = '字节'
   digest.hidden = true
   showProgress(0, 0)
   let device
@@ -170,9 +240,9 @@ button.onclick = async () => {
     }
     report('正在申请 Vendor 接口 ' + vendor.interfaceNumber)
     await device.claimInterface(vendor.interfaceNumber)
-    await download(device)
+    await download(device, recording)
   } catch (error) {
-    report(statusLine.textContent + ' ' + error.name + ' ' + error.message, 'error')
+    report(error.name === 'Error' ? error.message : error.name + ' ' + error.message, 'error')
   } finally {
     if (device?.opened) {
       try {
@@ -182,8 +252,12 @@ button.onclick = async () => {
       }
     }
     button.disabled = false
+    record.disabled = false
   }
 }
+
+record.onclick = () => run(true)
+button.onclick = () => run(false)
 
 if (!window.isSecureContext) {
   report('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开测试页。', 'error')
@@ -192,6 +266,7 @@ if (!window.isSecureContext) {
 } else {
   report('WebUSB 可用。耳机切换到 BULK 模式后即可开始。')
   button.disabled = false
+  record.disabled = false
 }
 </script>
 </body>
