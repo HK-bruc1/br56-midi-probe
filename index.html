@@ -225,8 +225,27 @@ async function prepareRecording() {
     throw new Error('录音接收需要浏览器临时文件支持，请使用新版 Chrome。')
   }
   const directory = await navigator.storage.getDirectory()
+  if (typeof directory.keys === 'function') {
+    for await (const entryName of directory.keys()) {
+      if (entryName.startsWith('t2622-') && entryName.endsWith('.tmp')) {
+        try {
+          await directory.removeEntry(entryName)
+        } catch {
+          // Ignore entries already gone or held by another tab.
+        }
+      }
+    }
+  }
   const name = 't2622-' + crypto.randomUUID() + '.tmp'
   const handle = await directory.getFileHandle(name, { create: true })
+  if (typeof handle.createWritable !== 'function') {
+    try {
+      await directory.removeEntry(name)
+    } catch {
+      // Ignore cleanup errors when writable streams are unavailable.
+    }
+    throw new Error('录音接收需要浏览器临时文件写入支持，请使用 Chrome 109 或更高版本。')
+  }
   temporaryRecording = { directory, name, handle }
   temporaryRecording.writer = await handle.createWritable()
   return temporaryRecording
