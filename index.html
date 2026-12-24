@@ -134,10 +134,10 @@
       <h2>连接耳机</h2>
       <div class="fields">
         <label>名称前缀<input id="prefix" value="IKKO" placeholder="全部" autocomplete="off"></label>
-        <label>联调凭据<input type="password" id="payload" placeholder="64 位十六进制" autocomplete="off"
-          autocapitalize="off" spellcheck="false" aria-describedby="keyHelp"></label>
+        <label>V23 鉴权载荷<input type="password" id="payload" placeholder="64 个十六进制字符" autocomplete="off"
+          autocapitalize="off" spellcheck="false" aria-describedby="payloadHelp"></label>
       </div>
-      <p class="hint" id="keyHelp">粘贴 SDK 生成的 32 字节 AppKey 载荷，仅用于本次连接。改过蓝牙名可清空前缀。</p>
+      <p class="hint" id="payloadHelp">请使用 APP SDK 为本次联调生成的载荷。改过蓝牙名可清空前缀。</p>
       <button id="connect">连接并读取清单</button>
     </div>
     <div id="connected" hidden>
@@ -154,7 +154,7 @@
       <div class="meter"><strong id="received">0</strong><small id="size"></small></div>
       <progress id="meter" max="1" value="0" aria-label="已接收字节"></progress>
       <dl>
-        <div><dt>已持久化</dt><dd id="durable">0 B</dd></div>
+        <div><dt id="savedLabel">已持久化</dt><dd id="durable">0 B</dd></div>
         <div><dt>当前进度</dt><dd id="percent">0%</dd></div>
         <div><dt>本次平均速度</dt><dd id="speed">—</dd></div>
         <div><dt>本次接收用时</dt><dd id="elapsed">—</dd></div>
@@ -250,13 +250,18 @@ const encode = new TextEncoder()
 const decode = new TextDecoder()
 const stopReply = '*DEV#filecmd#0#'
 
-function authFrame(hex) {
-  const payload = hex.replace(/\s/g, '')
-  if (!/^[0-9a-f]{64}$/i.test(payload)) throw new Error('请输入 32 字节联调载荷，共 64 个十六进制字符')
+function readAuthFrame() {
+  const hex = $('payload').value.replace(/\s/g, '')
+  $('payload').value = ''
+  if (!/^[0-9a-f]{64}$/i.test(hex)) {
+    throw new Error('V23 鉴权载荷应为 64 个十六进制字符')
+  }
+  const payload = Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16))
   const prefix = encode.encode('*APP#appkey#')
   const frame = new Uint8Array(prefix.length + 32 + 1)
   frame.set(prefix)
-  frame.set(payload.match(/../g).map(pair => parseInt(pair, 16)), prefix.length)
+  frame.set(payload, prefix.length)
+  payload.fill(0)
   frame[frame.length - 1] = 0x23
   return frame
 }
@@ -339,7 +344,7 @@ class RdxBle {
     await this.exchange('ostype', '*APP#ostype#0#', bytes => {
       if (decode.decode(bytes) === '*DEV#ostype#') return true
     })
-    log('V23 鉴权成功，Android 平台已确认')
+    log('V23 鉴权成功，设备已确认 ostype#0')
   }
 
   close(reason = '蓝牙已断开') {
@@ -483,12 +488,13 @@ function parseList(buffer) {
 // 未确认设备身份时，记录仅随当前连接保存在内存中。
 class Checkpoints {
   constructor(persistent) {
-    if (!persistent) this.temporary = new Map()
+    if (persistent) this.storage = localStorage
+    else this.temporary = new Map()
   }
 
   read(entry) {
     const key = 'rdx-v23.' + entry.key
-    const json = this.temporary ? this.temporary.get(key) : localStorage.getItem(key)
+    const json = this.temporary ? this.temporary.get(key) : this.storage.getItem(key)
     if (json) {
       try {
         const { offset, crc } = JSON.parse(json) ?? {}
@@ -503,10 +509,51 @@ class Checkpoints {
   commit(entry, saved) {
     const key = 'rdx-v23.' + entry.key
     if (this.temporary) this.temporary.set(key, JSON.stringify(saved))
-    else if (saved.offset) localStorage.setItem(key, JSON.stringify(saved))
-    else localStorage.removeItem(key)
+    else if (saved.offset) this.storage.setItem(key, JSON.stringify(saved))
+    else this.storage.removeItem(key)
     entry.offset = saved.offset
   }
+}
+
+async function prepareRecordings(client) {
+  client.folder = 'rdx-v23-' + (client.key ?? crypto.randomUUID())
+  if (navigator.storage?.getDirectory && window.Worker) {
+    try {
+      client.root = await navigator.storage.getDirectory()
+      client.checkpoints = new Checkpoints(!!client.key)
+      client.directory = await client.root.getDirectoryHandle(client.folder, { create: true })
+      return
+    } catch (error) {
+      if (!['SecurityError', 'NotAllowedError', 'NotSupportedError'].includes(error.name)) throw error
+      log(`浏览器限制了录音存储（${error.name}）`)
+    }
+  }
+  // file:// 下浏览器可能暴露 getDirectory 却拒绝访问。缓存随本次 BLE 连接释放。
+  client.cache = new Map()
+  log('已启用临时缓存。跨连接续传请通过 HTTPS 或本机 127.0.0.1 打开页面')
+}
+
+function cachedRecording(entry) {
+  function reset() {
+    entry.parts.length = 0
+    entry.offset = 0
+  }
+
+  function append(bytes) {
+    entry.parts.push(new Blob([bytes]))
+    entry.offset += bytes.length
+  }
+
+  async function verify() {
+    const file = new Blob(entry.parts)
+    let crc = 0
+    for await (const bytes of file.stream()) crc = crc32(bytes, crc)
+    if (file.size !== entry.size || crc !== entry.crc) {
+      reset()
+      throw new Error('整文件长度或 CRC32 错误，已清除临时缓存，请重新下载')
+    }
+  }
+  return { append, verify, reset }
 }
 
 // 同一文件的断点读取、校验与更新都在 Worker 持有 OPFS 独占句柄期间完成。
@@ -587,6 +634,7 @@ function recordingWorker() {
 }
 
 async function withRecording({ directory, checkpoints }, entry, work) {
+  if (entry.parts) return work(cachedRecording(entry))
   const handle = await directory.getFileHandle(entry.key + '.raw', { create: true })
   const source = new Blob([$('shared').textContent, '\n(', recordingWorker.toString(), ')()'],
     { type: 'text/javascript' })
@@ -690,7 +738,8 @@ function controls() {
   $('start').textContent = selected.offset === selected.size ? '校验并导出'
     : selected.offset ? '继续下载' : '开始下载'
   $('reset').hidden = busy || !selected.offset
-  $('reset').textContent = selected.offset === selected.size ? '清除本机副本' : '清除本机断点'
+  $('reset').textContent = selected.parts ? '清除临时缓存'
+    : selected.offset === selected.size ? '清除本机副本' : '清除本机断点'
 }
 
 function progress(entry, received, base = received, seconds = 0) {
@@ -706,7 +755,8 @@ function progress(entry, received, base = received, seconds = 0) {
 
 function updateRow(entry) {
   const scene = ['会议', '通话'][entry.scene] ?? `场景 ${entry.scene}`
-  const saved = entry.offset === entry.size ? '已收齐' : `已存 ${format.format(entry.offset)} B`
+  const label = entry.parts ? '已缓存' : '已存'
+  const saved = entry.offset === entry.size ? '已收齐' : `${label} ${format.format(entry.offset)} B`
   entry.details.textContent = `${scene} · ${format.format(entry.size)} B · ${saved}`
 }
 
@@ -756,8 +806,14 @@ async function refresh() {
     if (!list) throw new Error('清单已变更或设备正忙，请刷新清单')
   }
   for (const entry of list) {
-    entry.key = await fingerprint([session.directory.name, entry.sn, entry.name, entry.size, entry.crc])
-    entry.offset = session.checkpoints.read(entry).offset
+    entry.key = await fingerprint([session.folder, entry.sn, entry.name, entry.size, entry.crc])
+    if (session.cache) {
+      entry.parts = session.cache.get(entry.key) ?? []
+      session.cache.set(entry.key, entry.parts)
+      entry.offset = entry.parts.reduce((total, part) => total + part.size, 0)
+    } else {
+      entry.offset = session.checkpoints.read(entry).offset
+    }
   }
   if (session.closed) return
   displayList(list, previous)
@@ -781,8 +837,7 @@ function releaseSession() {
 }
 
 async function connect() {
-  const frame = authFrame($('payload').value)
-  $('payload').value = ''
+  const frame = readAuthFrame()
   const namePrefix = $('prefix').value.trim()
   const options = namePrefix ? { filters: [{ namePrefix }] } : { acceptAllDevices: true }
   status('请选择耳机并允许蓝牙访问')
@@ -791,14 +846,14 @@ async function connect() {
     status('正在连接并验证耳机…')
     session = new RdxBle(device, disconnected)
     await timed(session.connect(frame))
-    session.root = await navigator.storage.getDirectory()
-    const folder = 'rdx-v23-' + (session.key ?? crypto.randomUUID())
-    session.directory = await session.root.getDirectoryHandle(folder, { create: true })
-    session.checkpoints = new Checkpoints(!!session.key)
+    if (session.closed) return
+    await prepareRecordings(session)
     if (session.closed) return
     session.ready = true
     $('device').textContent = device.name || 'RDX 耳机'
-    $('identity').textContent = session.key ? '已鉴权 · 可在同一浏览器和站点续传' : '设备身份不完整 · 断点仅在本次连接有效'
+    $('savedLabel').textContent = session.cache ? '已缓存' : '已持久化'
+    $('identity').textContent = session.cache ? '已鉴权 · 临时缓存仅限本次连接，请在断开前保存录音'
+      : session.key ? '已鉴权 · 可在同一浏览器和站点续传' : '设备身份不完整 · 断点仅在本次连接有效'
   } catch (error) {
     session?.close()
     throw error
@@ -881,13 +936,20 @@ async function download() {
     updateRow(entry)
     $('durable').textContent = format.format(entry.offset) + ' B'
     if (run.reason) {
-      status(`${run.reason} · SN ${entry.sn} 已持久化 ${entry.offset} B`)
+      const saved = client.closed && entry.parts ? '临时缓存已释放'
+        : `${$('savedLabel').textContent} ${entry.offset} B`
+      status(`${run.reason} · SN ${entry.sn} ${saved}`)
       if (run.reason === '已取消下载') selectEntry(null)
     }
   }
   if (run.reason || client.closed) return
-  const handle = await client.directory.getFileHandle(entry.key + '.raw')
-  const file = await handle.getFile()
+  let file
+  if (entry.parts) {
+    file = new Blob(entry.parts)
+  } else {
+    const handle = await client.directory.getFileHandle(entry.key + '.raw')
+    file = await handle.getFile()
+  }
   if (client.closed) return
   if (file.size !== entry.size) throw new Error('本机录音长度已变化，请重新校验')
   $('export').href = URL.createObjectURL(file)
@@ -941,11 +1003,9 @@ window.addEventListener('pagehide', () => {
 })
 
 if (!window.isSecureContext) {
-  status('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开页面', 'error')
+  status('请通过 HTTPS 或本机的 http://127.0.0.1 打开页面', 'error')
 } else if (!navigator.bluetooth?.requestDevice) {
-  status('当前浏览器未提供 Web Bluetooth，请使用支持蓝牙的 Chrome', 'error')
-} else if (!navigator.storage?.getDirectory || !window.Worker) {
-  status('浏览器缺少 OPFS 文件支持，请使用新版 Chrome', 'error')
+  status('当前浏览器未提供 Web Bluetooth，请使用支持蓝牙的 Chrome 或 Edge', 'error')
 }
 $('connect').disabled = $('message').dataset.state === 'error'
 </script>
@@ -1265,7 +1325,7 @@ window.addEventListener('pagehide', event => {
 })
 
 if (!window.isSecureContext) {
-  report('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开测试页。', 'error')
+  report('请通过 HTTPS 或本机的 http://127.0.0.1 打开测试页。', 'error')
 } else if (!navigator.usb) {
   report('当前浏览器未提供 WebUSB。请使用支持 WebUSB 的 Chrome。', 'error')
 } else {
