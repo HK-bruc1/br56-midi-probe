@@ -3,70 +3,954 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
-  <title>T2622 · USB Bulk 测速</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>T2622 · 录音同步</title>
   <style>
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    :root {
+      color-scheme: light;
+      --ink: #122f31;
+      --muted: #526b6c;
+      --line: #d7e3e0;
+      --teal: #006b58;
+      --tint: #e5f5ef;
+      --error: #a1321b;
+    }
     body {
       margin: 0;
-      background: #edf3f3;
-      color: #142d34;
-      font: 16px/1.6 Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #f0f5f3;
+      color: var(--ink);
+      font: 16px/1.55 Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-variant-numeric: tabular-nums;
     }
-    main { width: min(100% - 32px, 480px); margin: clamp(28px, 9vh, 96px) auto; }
-    header { display: flex; align-items: center; justify-content: space-between; }
-    h1 { font-size: clamp(22px, 6vw, 28px); letter-spacing: -.035em; margin: 0; }
-    header span, dt, small { color: #506870; font-size: 14px; }
-    section {
-      margin: 18px 0;
-      padding: clamp(18px, 5vw, 28px);
-      border: 1px solid #d9e3e4;
-      border-radius: 18px;
+    main { width: min(100% - 32px, 580px); margin: 28px auto 56px; }
+    header, .row, .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    header { margin-bottom: 20px; }
+    .brand, #link { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
+    .brand { font-weight: 650; letter-spacing: .08em; }
+    .wave { display: flex; gap: 2px; height: 21px; align-items: center; }
+    .wave i { width: 3px; height: 7px; background: var(--teal); border-radius: 3px; }
+    .wave i:nth-child(2), .wave i:nth-child(4) { height: 14px; }
+    .wave i:nth-child(3) { height: 21px; }
+    #link::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #829695; }
+    #link.online { color: var(--teal); }
+    #link.online::before { background: #098264; box-shadow: 0 0 0 4px #daeee7; }
+    h1, h2, p, dl { margin: 0; }
+    h1 { font-size: 30px; letter-spacing: -.03em; margin-top: 6px; }
+    h2 { font-size: 18px; }
+    section, details {
       background: white;
-      box-shadow: 0 8px 30px #183f4c09;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: 0 5px 18px #1b402905;
+      margin: 14px 0;
+      padding: clamp(16px, 4vw, 24px);
     }
-    .meter { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
-    strong, dd { font-variant-numeric: tabular-nums; }
-    strong { font-size: clamp(30px, 9vw, 42px); line-height: 1.3; letter-spacing: -.04em; }
-    progress { width: 100%; height: 10px; border: 0; background: #e0ebeb; border-radius: 10px; }
-    progress::-webkit-progress-bar { background: #e0ebeb; border-radius: 10px; }
-    progress::-webkit-progress-value { background: #008572; border-radius: 10px; }
-    dl { display: grid; grid-template-columns: 1.25fr 1fr; margin: 20px 0; }
-    dd { margin: 0; font-weight: 600; }
-    button {
-      width: 100%; color: white; background: #006958; font: inherit;
-      font-weight: 600; border: 0; border-radius: 10px; padding: 13px; cursor: pointer;
+    .fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin-top: 16px; }
+    label { font-size: 14px; font-weight: 600; min-width: 0; }
+    input {
+      width: 100%; margin: 6px 0; padding: 11px; border: 1px solid #b9ccca; border-radius: 9px;
+      font: 16px/1.4 Inter, "Microsoft YaHei", sans-serif; color: var(--ink);
     }
-    button:disabled { cursor: default; background: #60767a; }
-    #run { margin-top: 10px; background: #e2efee; color: #175844; }
-    #run:disabled { opacity: .55; }
-    #save { color: #006958; font-weight: 600; }
-    #file { margin: 0 0 10px; }
-    #status { margin: 0; color: #385761; overflow-wrap: anywhere; }
-    #status[data-state="error"] { color: #a3331f; }
-    #status[data-state="pass"] { color: #006958; font-weight: 600; }
-    #digest { font: 14px/1.6 "IBM Plex Mono", monospace; overflow-wrap: anywhere; }
+    :focus-visible { outline: 3px solid #379c8e; outline-offset: 3px; }
+    button, .download {
+      display: block; text-align: center; text-decoration: none; cursor: pointer;
+      border: 0; border-radius: 10px; color: white; background: var(--teal);
+      font: inherit; font-weight: 600; padding: 12px 16px;
+    }
+    button:hover:enabled, .download:hover { filter: brightness(.93); }
+    button:disabled { opacity: .52; cursor: default; }
+    .secondary, #run { background: var(--tint); color: #145946; }
+    .plain { padding: 9px 0; background: none; color: var(--teal); font-size: 14px; flex-shrink: 0; }
+    #reset { color: var(--error); }
+    #connect, #run, #record { margin-top: 14px; width: 100%; }
+    #device { overflow-wrap: anywhere; }
+    .actions { margin-top: 16px; }
+    .actions > * { flex: 1; }
+    dt, small, .hint, #file { font-size: 14px; color: var(--muted); font-weight: 400; }
+    .hint { margin-top: 4px; }
+    #message, #status { margin-top: 14px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+    [data-state="error"] { color: var(--error) !important; }
+    [data-state="pass"] { color: var(--teal) !important; font-weight: 600; }
+    #items { margin: 10px -6px 0; max-height: 270px; overflow: auto; scrollbar-width: thin; }
+    .entry {
+      display: grid; grid-template-columns: auto 1fr; gap: 0 12px; align-items: center; width: 100%;
+      text-align: left; padding: 12px; color: var(--ink); background: white; font-size: 15px;
+    }
+    .entry[aria-pressed=true] { background: var(--tint); }
+    .entry:disabled { opacity: 1; }
+    .entry:focus-visible { outline-offset: -3px; }
+    .entry::before {
+      content: ""; grid-row: 1 / 3; width: 12px; height: 12px; border-radius: 50%;
+      border: 1px solid #829695; box-shadow: inset 0 0 0 3px white;
+    }
+    .entry[aria-pressed=true]::before { background: var(--teal); border-color: var(--teal); }
+    .entry span, #marks { overflow-wrap: anywhere; }
+    #marks { margin-top: 6px; }
+    #transfer { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 16px; }
+    #selected, #reset { font-size: 14px; }
+    .meter { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+    strong { font-size: clamp(27px, 8vw, 38px); line-height: 1.35; letter-spacing: -.035em; }
+    progress { width: 100%; height: 9px; border: 0; background: #e0ebeb; border-radius: 9px; }
+    progress::-webkit-progress-bar { background: #e0ebeb; border-radius: 9px; }
+    progress::-webkit-progress-value { background: #008572; border-radius: 9px; }
+    dl { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; margin: 14px 0; }
+    dd { margin: 2px 0 0; font-weight: 600; }
+    #checksum, #digest, #events { font: 13px/1.65 "IBM Plex Mono", monospace; overflow-wrap: anywhere; }
+    details { padding-block: 0; }
+    summary { padding: 16px 0; cursor: pointer; color: var(--muted); font-size: 15px; font-weight: 600; }
+    details[open] { padding-bottom: 18px; }
+    #events { white-space: pre-wrap; margin: 0; max-height: 240px; overflow-y: auto; }
+    #save { color: var(--teal); font-weight: 600; }
+    #file, #digest { margin: 12px 0 0; }
+    @media (max-width: 520px) {
+      main { margin-top: 18px; }
+      header { margin-bottom: 12px; }
+      h1 { font-size: 26px; margin-top: 2px; }
+      section { padding-block: 12px; margin: 10px 0; }
+      #message, #items { margin-top: 6px; }
+      #transfer { margin-top: 8px; padding-top: 10px; }
+      dl { margin: 10px 0; gap: 8px; }
+    }
+    @media (max-width: 360px) {
+      .fields { grid-template-columns: 1fr; gap: 6px; }
+      .actions { flex-wrap: wrap; }
+      .actions > * { min-width: 120px; }
+    }
   </style>
 </head>
 <body>
 <main>
-  <header><h1>USB Bulk 测速</h1><span>T2622</span></header>
-  <section aria-label="接收进度">
+  <header>
+    <div>
+      <div class="brand"><span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>T2622 · RDX V23</div>
+      <h1>录音同步</h1>
+    </div>
+    <span id="link">BLE 未连接</span>
+  </header>
+  <section aria-label="蓝牙连接">
+    <div id="setup">
+      <h2>连接耳机</h2>
+      <div class="fields">
+        <label>名称前缀<input id="prefix" value="IKKO" placeholder="全部" autocomplete="off"></label>
+        <label>联调凭据<input type="password" id="payload" placeholder="64 位十六进制" autocomplete="off"
+          autocapitalize="off" spellcheck="false" aria-describedby="keyHelp"></label>
+      </div>
+      <p class="hint" id="keyHelp">粘贴 SDK 生成的 32 字节 AppKey 载荷，仅用于本次连接。改过蓝牙名可清空前缀。</p>
+      <button id="connect">连接并读取清单</button>
+    </div>
+    <div id="connected" hidden>
+      <div class="row"><h2 id="device"></h2><button id="disconnect" class="plain">断开连接</button></div>
+      <p id="identity" class="hint"></p>
+    </div>
+    <p id="message" role="status" hidden></p>
+  </section>
+  <section id="library" aria-labelledby="heading" hidden>
+    <div class="row"><h2 id="heading">录音清单</h2><button id="refresh" class="plain">刷新清单</button></div>
+    <div id="items"></div>
+    <div id="transfer" hidden>
+      <div class="row"><b id="selected"></b><button id="reset" class="plain" hidden>清除本机断点</button></div>
+      <div class="meter"><strong id="received">0</strong><small id="size"></small></div>
+      <progress id="meter" max="1" value="0" aria-label="已接收字节"></progress>
+      <dl>
+        <div><dt>已持久化</dt><dd id="durable">0 B</dd></div>
+        <div><dt>当前进度</dt><dd id="percent">0%</dd></div>
+        <div><dt>本次平均速度</dt><dd id="speed">—</dd></div>
+        <div><dt>本次接收用时</dt><dd id="elapsed">—</dd></div>
+      </dl>
+      <p id="checksum"></p>
+      <div class="actions">
+        <button id="start">开始下载</button>
+        <button id="pause" hidden>暂停下载</button>
+        <button id="cancel" class="secondary" hidden>取消下载</button>
+        <a id="export" class="download" hidden>保存原始录音</a>
+      </div>
+      <p id="marks" class="hint"></p>
+    </div>
+  </section>
+  <details id="history" hidden>
+    <summary>联调日志</summary>
+    <pre id="events"></pre>
+  </details>
+  <details>
+    <summary>USB Bulk 对照测速</summary>
+    <p class="hint">仅用于 USB-ECM 测试固件。切换到 BULK 布局后，选择耳机并授权 USB 访问。</p>
     <p id="file">最新录音</p>
     <div class="meter"><strong id="count">0</strong><small id="total">字节</small></div>
-    <progress id="progress" max="14400000" value="0" aria-label="已接收"></progress>
+    <progress id="progress" max="14400000" value="0" aria-label="USB 已接收字节"></progress>
     <dl>
       <div><dt>平均速度</dt><dd id="rate">—</dd></div>
       <div><dt>接收用时</dt><dd id="time">—</dd></div>
     </dl>
-    <button type="button" id="record" disabled>接收最新录音并测速</button>
-    <button type="button" id="run" disabled>合成数据对照测速 · 14.4 MB</button>
-  </section>
-  <p id="status" role="status">正在检查 WebUSB…</p>
-  <p id="digest" hidden></p>
-  <a id="save" hidden>保存录音</a>
+    <button id="record" disabled>接收最新录音并测速</button>
+    <button id="run" disabled>合成数据对照测速 · 14.4 MB</button>
+    <p id="status" role="status"></p>
+    <p id="digest" hidden></p>
+    <a id="save" hidden>保存录音</a>
+  </details>
 </main>
+<script id="shared">
+'use strict'
+
+const crcTable = (() => {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < table.length; n++) {
+    let value = n
+    for (let bit = 0; bit < 8; bit++) {
+      value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0)
+    }
+    table[n] = value
+  }
+  return table
+})()
+
+function updateCrc32(crc, bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 0xff]
+  }
+  return crc
+}
+
+function crc32(bytes, previous = 0) {
+  return (updateCrc32(previous ^ 0xffffffff, bytes) ^ 0xffffffff) >>> 0
+}
+
+function uint32(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff
+}
+
+</script>
 <script>
+const format = new Intl.NumberFormat('zh-CN')
+
+async function timed(transfer) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('15 秒无响应')), 15000)
+  })
+  try {
+    return await Promise.race([transfer, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+</script>
+<script type="module">
+// IKKO 固件 · BLE 录音同步
+const uuid = {
+  service: '06068d0c-6b97-11ef-b864-0240ac120002',
+  rx: '06068d1c-6b97-11ef-b864-0241ac120002',
+  tx: '06068d2c-6b97-11ef-b864-0242ac120002',
+  identity: '06068d3c-6b97-11ef-b864-0243ac120002'
+}
+const listChunk = 96
+const fileBlock = 24480
+const encode = new TextEncoder()
+const decode = new TextDecoder()
+const stopReply = '*DEV#filecmd#0#'
+
+function authFrame(hex) {
+  const payload = hex.replace(/\s/g, '')
+  if (!/^[0-9a-f]{64}$/i.test(payload)) throw new Error('请输入 32 字节联调载荷，共 64 个十六进制字符')
+  const prefix = encode.encode('*APP#appkey#')
+  const frame = new Uint8Array(prefix.length + 32 + 1)
+  frame.set(prefix)
+  frame.set(payload.match(/../g).map(pair => parseInt(pair, 16)), prefix.length)
+  frame[frame.length - 1] = 0x23
+  return frame
+}
+
+async function fingerprint(fields) {
+  const bytes = encode.encode(JSON.stringify(fields))
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// 仅使用厂商 Identity 中的 MAC、Label SN 和浏览器设备 ID，不记录 AuthKey。
+async function deviceKey(device, value) {
+  const fields = decode.decode(value).split(',')
+  const mac = fields[3]
+  const label = fields[5]
+  if (fields.length !== 7 || fields[0] !== 'C' || !device.id || !/^[a-z0-9]{24}$/i.test(fields[4]) ||
+      !/^[0-9a-f]{12}$/i.test(mac) || /^0{12}$/.test(mac) || (parseInt(mac.slice(0, 2), 16) & 1) ||
+      !/^[a-z0-9]{16}$/i.test(label) || /^0{16}$/.test(label)) return null
+  return fingerprint([device.id, mac.toUpperCase(), label])
+}
+
+// V23 一次请求一个二进制帧。仅扫描 ASCII 头部，后面的任意字节均按声明长度组装。
+function binaryReply(command, fields, limit) {
+  const prefix = '*DEV#' + command + '#'
+  const buffer = new Uint8Array(64 + limit)
+  let used = 0
+  let header
+  let bodyStart
+  return bytes => {
+    if (!used && !prefix.startsWith(decode.decode(bytes.subarray(0, prefix.length)))) return
+    if (used + bytes.length > buffer.length) throw new Error(command + ' 回包过长')
+    buffer.set(bytes, used)
+    used += bytes.length
+    if (!header) {
+      const text = decode.decode(buffer.subarray(0, Math.min(used, 64)))
+      const parts = text.slice(prefix.length).split('#')
+      if (parts.length <= fields && used < 64) return
+      const values = parts.slice(0, fields)
+      header = values.map(Number)
+      if (!text.startsWith(prefix) || parts.length <= fields ||
+          values.some(value => !/^\d+$/.test(value)) || !header.every(uint32)) {
+        throw new Error(command + ' 响应头无效')
+      }
+      bodyStart = prefix.length + values.join('#').length + 1
+    }
+    const length = header.at(-2)
+    if (length > limit || used > bodyStart + length) throw new Error(command + ' 数据长度无效')
+    if (used < bodyStart + length) return
+    const data = buffer.subarray(bodyStart, used)
+    if (crc32(data) !== header.at(-1)) throw new Error(command + ' 分包 CRC32 错误')
+    return { header, data }
+  }
+}
+
+class RdxBle {
+  constructor(device, onDisconnect) {
+    this.device = device
+    this.onDisconnect = onDisconnect
+    this.onLost = () => this.close()
+    this.onNotify = event => this.receive(event.target.value)
+    device.addEventListener('gattserverdisconnected', this.onLost)
+  }
+
+  async connect(frame) {
+    const server = await this.device.gatt.connect()
+    const service = await server.getPrimaryService(uuid.service)
+    const identity = await service.getCharacteristic(uuid.identity)
+    this.key = await deviceKey(this.device, await identity.readValue())
+    this.rx = await service.getCharacteristic(uuid.rx)
+    this.tx = await service.getCharacteristic(uuid.tx)
+    this.tx.addEventListener('characteristicvaluechanged', this.onNotify)
+    await this.tx.startNotifications()
+    log('已读取 Identity，已订阅 TX 通知')
+    await this.exchange('appkey', frame, bytes => {
+      const text = decode.decode(bytes)
+      if (text === '*DEV#appkey#0#') return true
+      if (text.startsWith('*DEV#appkey#')) throw new Error('设备拒绝鉴权，请核对联调凭据')
+    })
+    frame.fill(0)
+    await this.exchange('ostype', '*APP#ostype#0#', bytes => {
+      if (decode.decode(bytes) === '*DEV#ostype#') return true
+    })
+    log('V23 鉴权成功，Android 平台已确认')
+  }
+
+  close(reason = '蓝牙已断开') {
+    if (this.closed) return
+    this.closed = true
+    this.device.removeEventListener('gattserverdisconnected', this.onLost)
+    this.tx?.removeEventListener('characteristicvaluechanged', this.onNotify)
+    this.interrupt(reason)
+    this.device.gatt.disconnect()
+    this.onDisconnect(reason)
+  }
+
+  interrupt(reason) {
+    this.pending?.resolve({ error: new Error(reason) })
+  }
+
+  receive(view) {
+    if (this.closed) return
+    const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+    if (bytes.length === stopReply.length && decode.decode(bytes) === stopReply) {
+      if (this.pending?.command === 'filecmd') {
+        this.pending.resolve({ value: true })
+      } else {
+        this.onStop?.()
+      }
+      return
+    }
+    if (!this.pending || !bytes.length) return
+    try {
+      const value = this.pending.accept(bytes)
+      if (value !== undefined) this.pending.resolve({ value })
+    } catch (error) {
+      this.pending.resolve({ error })
+    }
+  }
+
+  async write(data) {
+    if (this.closed) throw new Error('蓝牙已断开')
+    const bytes = typeof data === 'string' ? encode.encode(data) : data
+    await this.rx.writeValueWithoutResponse(bytes)
+  }
+
+  // 先安装接收器再写 GATT。即使回包早于写完成，也等写完成后才发下一条。
+  async exchange(command, data, accept) {
+    if (this.pending) throw new Error('上一条 BLE 请求尚未完成')
+    const reply = new Promise(resolve => { this.pending = { command, accept, resolve } })
+    let result
+    try {
+      result = await timed(this.write(data).then(() => reply))
+    } catch (error) {
+      const stage = command === 'appkey' ? '鉴权（单次写入 45 字节）' : command
+      const message = stage + ' 通信失败，' + error.message
+      this.close(message)
+      throw new Error(message)
+    } finally {
+      this.pending = null
+    }
+    if (result.error) throw result.error
+    return result.value
+  }
+
+  async stop() {
+    await this.exchange('filecmd', '*APP#filecmd#0#', () => undefined)
+    log('收到 filecmd 停止回执')
+  }
+
+  async list() {
+    // getlist 的 ACK 和 flist 可能在同一次 GATT 写完成前连续到达。
+    let acknowledged = false
+    const [length, packs] = await this.exchange('getlist', '*APP#getlist#', bytes => {
+      const text = decode.decode(bytes)
+      if (text === '*DEV#getlist#0#') acknowledged = true
+      else if (text.startsWith('*DEV#getlist#')) throw new Error('清单读取失败，请在存储空闲时刷新')
+      if (acknowledged && text.startsWith('*DEV#flist#')) {
+        const match = /^\*DEV#flist#(\d+)#(\d+)#$/.exec(text)
+        if (!match) return []
+        return [Number(match[1]), Number(match[2])]
+      }
+    })
+    try {
+      if (!uint32(length) || length > 64 * 1024 || packs !== Math.ceil(length / listChunk)) {
+        throw new Error('清单长度与包数不一致')
+      }
+      const buffer = new Uint8Array(length)
+      for (let pack = 1; pack <= packs; pack++) {
+        const { header, data } = await this.exchange('listreq', `*APP#listreq#0#${pack}#`,
+          binaryReply('listreq', 3, listChunk))
+        if (!data.length) return null
+        const at = (pack - 1) * listChunk
+        if (header[0] !== pack || data.length !== Math.min(length - at, listChunk)) {
+          throw new Error('清单分包序号或长度不符')
+        }
+        buffer.set(data, at)
+      }
+      log(`清单 ${length} B · ${packs} 包`)
+      return length ? parseList(buffer) : []
+    } finally {
+      if (!this.closed) {
+        try {
+          await timed(this.write('*APP#listreq#0#0#'))
+        } catch (error) {
+          this.close()
+          throw error
+        }
+      }
+    }
+  }
+
+  async block(entry, base, pack) {
+    const command = `*APP#opusfile#0#${entry.sn}#${pack}#0#${base}#`
+    const { header, data } = await this.exchange('opusfile', command, binaryReply('opusfile', 5, fileBlock))
+    const remaining = entry.size - base
+    const expected = Math.min(fileBlock, remaining - (pack - 1) * fileBlock)
+    const [sn, total, number] = header
+    if (sn !== entry.sn || number !== pack) throw new Error('收到其他录音或错误包号')
+    if (!total || !data.length) throw new Error(`设备拒绝第 ${pack} 包，录音结束或存储空闲后再续传`)
+    if (total !== Math.ceil(remaining / fileBlock) || data.length !== expected) {
+      throw new Error('录音包数或长度与清单不一致，请刷新清单')
+    }
+    return data
+  }
+}
+
+function parseList(buffer) {
+  const list = JSON.parse(decode.decode(buffer))
+  if (!Array.isArray(list) || list.length > 32) throw new Error('录音清单格式错误')
+  const seen = new Set()
+  return list.map(item => {
+    const { sn, name, size, crc, scene, marks } = item
+    if (!uint32(sn) || !sn || seen.has(sn) || typeof name !== 'string' || !name ||
+        !uint32(size) || typeof crc !== 'string' || !/^\d+$/.test(crc) || !uint32(Number(crc)) ||
+        !uint32(scene) || !Array.isArray(marks) || !marks.every(uint32)) {
+      throw new Error('录音身份或元数据无效')
+    }
+    seen.add(sn)
+    return { sn, name, size, crc: Number(crc), scene, marks }
+  })
+}
+
+// 每次写入只替换一条很小的断点记录，避免每块都创建和关闭一个 OPFS 元数据文件。
+// 未确认设备身份时，记录仅随当前连接保存在内存中。
+class Checkpoints {
+  constructor(persistent) {
+    if (!persistent) this.temporary = new Map()
+  }
+
+  read(entry) {
+    const key = 'rdx-v23.' + entry.key
+    const json = this.temporary ? this.temporary.get(key) : localStorage.getItem(key)
+    if (json) {
+      try {
+        const { offset, crc } = JSON.parse(json) ?? {}
+        if (uint32(offset) && offset <= entry.size && uint32(crc)) return { offset, crc }
+      } catch (error) {
+        if (error.name !== 'SyntaxError') throw error
+      }
+    }
+    return { offset: 0, crc: 0 }
+  }
+
+  commit(entry, saved) {
+    const key = 'rdx-v23.' + entry.key
+    if (this.temporary) this.temporary.set(key, JSON.stringify(saved))
+    else if (saved.offset) localStorage.setItem(key, JSON.stringify(saved))
+    else localStorage.removeItem(key)
+    entry.offset = saved.offset
+  }
+}
+
+// 同一文件的断点读取、校验与更新都在 Worker 持有 OPFS 独占句柄期间完成。
+function recordingWorker() {
+  let file, size, saved
+
+  function read(at, buffer) {
+    if (file.read(buffer, { at }) !== buffer.length) throw new Error('本机录音回读不完整')
+    return buffer
+  }
+
+  function prefixCrc(length) {
+    const buffer = new Uint8Array(128 * 1024)
+    let crc = 0
+    for (let at = 0; at < length; at += buffer.length) {
+      crc = crc32(read(at, buffer.subarray(0, length - at)), crc)
+    }
+    return crc
+  }
+
+  function reset() {
+    file.truncate(0)
+    file.flush()
+    saved = { offset: 0, crc: 0 }
+    return saved
+  }
+
+  function restore(checkpoint) {
+    saved = checkpoint
+    if (file.getSize() < saved.offset || prefixCrc(saved.offset) !== saved.crc) {
+      return false
+    }
+    // 页面可能在 flush 与提交断点之间被关闭。
+    if (file.getSize() > saved.offset) {
+      file.truncate(saved.offset)
+      file.flush()
+    }
+    return true
+  }
+
+  function append({ at, bytes }) {
+    const offset = at + bytes.length
+    if (at !== saved.offset || offset > size || !bytes.length) throw new Error('录音写入位置错误')
+    if (file.write(bytes, { at }) !== bytes.length) throw new Error('本机录音写入不完整')
+    file.flush()
+    const copy = read(at, new Uint8Array(bytes.length))
+    if (file.getSize() !== offset || copy.some((value, i) => value !== bytes[i])) {
+      throw new Error('本机录音回读校验失败')
+    }
+    saved = { offset, crc: crc32(copy, saved.crc) }
+    return saved
+  }
+
+  async function process(request) {
+    switch (request.op) {
+      case 'open':
+        size = request.size
+        file = await request.handle.createSyncAccessHandle()
+        break
+      case 'restore': return restore(request.checkpoint)
+      case 'append': return append(request)
+      case 'reset': return reset()
+      case 'verify':
+        return saved.offset === size && file.getSize() === size && prefixCrc(size) === request.crc
+      case 'close':
+        file?.close()
+        break
+    }
+  }
+
+  self.onmessage = async ({ data }) => {
+    try {
+      self.postMessage({ value: await process(data) })
+    } catch (error) {
+      self.postMessage({ error: { name: error.name, message: error.message } })
+    }
+  }
+}
+
+async function withRecording({ directory, checkpoints }, entry, work) {
+  const handle = await directory.getFileHandle(entry.key + '.raw', { create: true })
+  const source = new Blob([$('shared').textContent, '\n(', recordingWorker.toString(), ')()'],
+    { type: 'text/javascript' })
+  const url = URL.createObjectURL(source)
+  const worker = new Worker(url)
+  URL.revokeObjectURL(url)
+  let failed = false
+  function call(op, data = {}) {
+    return new Promise((resolve, reject) => {
+      worker.onerror = () => {
+        failed = true
+        reject(new Error('无法运行 OPFS 文件任务，请检查 Chrome 版本与页面权限'))
+      }
+      worker.onmessage = ({ data: reply }) => {
+        if (reply.error) reject(Object.assign(new Error(reply.error.message), { name: reply.error.name }))
+        else resolve(reply.value)
+      }
+      worker.postMessage({ op, ...data })
+    })
+  }
+  async function reset() {
+    checkpoints.commit(entry, await call('reset'))
+  }
+  async function append(bytes) {
+    const saved = await call('append', { at: entry.offset, bytes })
+    checkpoints.commit(entry, saved)
+  }
+  async function verify() {
+    if (!await call('verify', { crc: entry.crc })) {
+      await reset()
+      throw new Error('整文件长度或 CRC32 错误，已清除本机断点，请重新下载')
+    }
+  }
+  try {
+    await call('open', { handle, size: entry.size })
+    const checkpoint = checkpoints.read(entry)
+    entry.offset = checkpoint.offset
+    if (!await call('restore', { checkpoint })) {
+      await reset()
+      log('本地前缀校验失败，从头重新获取')
+    }
+    await work({ append, verify, reset })
+  } finally {
+    try {
+      if (!failed) await call('close')
+    } finally {
+      worker.terminate()
+    }
+  }
+}
+
+const $ = id => document.getElementById(id)
+const hex32 = value => value.toString(16).padStart(8, '0').toUpperCase()
+let session
+let busy = false
+let transfer
+let selected
+let entries = []
+
+function log(text) {
+  const events = $('events')
+  const line = new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '  ' + text
+  events.textContent = [line, ...events.textContent.split('\n')].slice(0, 80).join('\n')
+  $('history').hidden = false
+}
+
+function status(text, state = '') {
+  $('message').textContent = text
+  $('message').dataset.state = state
+  $('message').hidden = !text
+  if (text) log(text)
+}
+
+function clearExport() {
+  const link = $('export')
+  if (link.hasAttribute('href')) URL.revokeObjectURL(link.href)
+  link.removeAttribute('href')
+  link.hidden = true
+}
+
+function controls() {
+  const ready = session?.ready && !session.closed
+  $('link').textContent = ready ? 'BLE 已连接' : busy ? '处理中' : 'BLE 未连接'
+  $('link').classList.toggle('online', !!ready)
+  $('connected').hidden = !ready
+  $('setup').hidden = !!ready
+  $('connect').disabled = busy
+  $('prefix').disabled = busy
+  $('payload').disabled = busy
+  $('library').hidden = !ready
+  $('refresh').disabled = busy
+  for (const button of $('items').children) button.disabled = busy
+  $('transfer').hidden = !selected
+  if (!selected) return
+  const active = !!transfer
+  $('pause').hidden = !active
+  $('cancel').hidden = !active
+  $('pause').disabled = $('cancel').disabled = !!transfer?.reason || !!transfer?.finishing
+  $('start').hidden = active || !$('export').hidden
+  $('start').disabled = busy
+  $('start').textContent = selected.offset === selected.size ? '校验并导出'
+    : selected.offset ? '继续下载' : '开始下载'
+  $('reset').hidden = busy || !selected.offset
+  $('reset').textContent = selected.offset === selected.size ? '清除本机副本' : '清除本机断点'
+}
+
+function progress(entry, received, base = received, seconds = 0) {
+  $('received').textContent = format.format(received)
+  $('size').textContent = '/ ' + format.format(entry.size) + ' B'
+  $('meter').max = entry.size || 1
+  $('meter').value = received
+  $('durable').textContent = format.format(entry.offset) + ' B'
+  $('percent').textContent = (entry.size ? received * 100 / entry.size : 100).toFixed(1) + '%'
+  $('speed').textContent = seconds ? ((received - base) / seconds / 1000).toFixed(2) + ' KB/s' : '—'
+  $('elapsed').textContent = seconds ? seconds.toFixed(3) + ' 秒' : '—'
+}
+
+function updateRow(entry) {
+  const scene = ['会议', '通话'][entry.scene] ?? `场景 ${entry.scene}`
+  const saved = entry.offset === entry.size ? '已收齐' : `已存 ${format.format(entry.offset)} B`
+  entry.details.textContent = `${scene} · ${format.format(entry.size)} B · ${saved}`
+}
+
+function selectEntry(entry) {
+  clearExport()
+  selected = entry
+  for (const item of entries) item.button.setAttribute('aria-pressed', String(item === entry))
+  if (entry) {
+    $('selected').textContent = 'SN ' + entry.sn + ' · 已接收'
+    $('marks').textContent = entry.marks.length ? '标记（ms）  ' + entry.marks.join(' / ') : '无标记'
+    $('checksum').textContent = '清单 CRC32  ' + hex32(entry.crc)
+    progress(entry, entry.offset)
+  }
+  controls()
+}
+
+function displayList(list, previousKey) {
+  entries = list
+  $('heading').textContent = `录音清单 · ${list.length}`
+  $('items').replaceChildren()
+  for (const entry of list) {
+    const button = document.createElement('button')
+    const title = document.createElement('span')
+    title.textContent = `SN ${entry.sn} · ${entry.name}`
+    entry.details = document.createElement('small')
+    entry.button = button
+    updateRow(entry)
+    button.className = 'entry'
+    button.append(title, entry.details)
+    button.onclick = () => {
+      status('')
+      selectEntry(entry)
+    }
+    $('items').append(button)
+  }
+  selectEntry(list.find(item => item.key === previousKey) ?? list[0])
+}
+
+async function refresh() {
+  const previous = selected?.key
+  displayList([])
+  status('正在读取录音清单…')
+  let list = await session.list()
+  if (!list) {
+    log('清单快照失效，重新获取')
+    list = await session.list()
+    if (!list) throw new Error('清单已变更或设备正忙，请刷新清单')
+  }
+  for (const entry of list) {
+    entry.key = await fingerprint([session.directory.name, entry.sn, entry.name, entry.size, entry.crc])
+    entry.offset = session.checkpoints.read(entry).offset
+  }
+  if (session.closed) return
+  displayList(list, previous)
+  status(list.length ? '' : '耳机上暂无已封盘录音')
+}
+
+function disconnected(reason) {
+  if (transfer) transfer.reason = reason
+  displayList([])
+  status(reason)
+  if (!busy) releaseSession()
+}
+
+function releaseSession() {
+  if (!session?.closed) return
+  if (!session.key && session.directory) {
+    session.root.removeEntry(session.directory.name, { recursive: true })
+      .catch(() => log('本次连接的临时文件清理失败'))
+  }
+  session = null
+}
+
+async function connect() {
+  const frame = authFrame($('payload').value)
+  $('payload').value = ''
+  const namePrefix = $('prefix').value.trim()
+  const options = namePrefix ? { filters: [{ namePrefix }] } : { acceptAllDevices: true }
+  status('请选择耳机并允许蓝牙访问')
+  try {
+    const device = await navigator.bluetooth.requestDevice({ ...options, optionalServices: [uuid.service] })
+    status('正在连接并验证耳机…')
+    session = new RdxBle(device, disconnected)
+    await timed(session.connect(frame))
+    session.root = await navigator.storage.getDirectory()
+    const folder = 'rdx-v23-' + (session.key ?? crypto.randomUUID())
+    session.directory = await session.root.getDirectoryHandle(folder, { create: true })
+    session.checkpoints = new Checkpoints(!!session.key)
+    if (session.closed) return
+    session.ready = true
+    $('device').textContent = device.name || 'RDX 耳机'
+    $('identity').textContent = session.key ? '已鉴权 · 可在同一浏览器和站点续传' : '设备身份不完整 · 断点仅在本次连接有效'
+  } catch (error) {
+    session?.close()
+    throw error
+  } finally {
+    frame.fill(0)
+  }
+  await refresh()
+}
+
+function interrupt(reason) {
+  if (!transfer || transfer.reason) return
+  transfer.reason = reason
+  if (session.pending?.command === 'opusfile') session.interrupt(reason)
+  controls()
+}
+
+async function receiveFile(client, entry, run, disk) {
+  const base = entry.offset
+  progress(entry, base)
+  const start = performance.now()
+  let reading = false
+  try {
+    if (base < entry.size) {
+      status(`SN ${entry.sn} 从 ${base} B 开始，请保持页面在前台`)
+    }
+    for (let pack = 1; entry.offset < entry.size; pack++) {
+      if (run.reason) return
+      reading = true
+      entry.recheck = true
+      const bytes = await client.block(entry, base, pack)
+      if (run.reason) return
+      const elapsed = (performance.now() - start) / 1000
+      if (pack === 1) log(`SN ${entry.sn} 首块 ${bytes.length} B · ${Math.round(elapsed * 1000)} ms`)
+      progress(entry, entry.offset + bytes.length, base, elapsed)
+      await disk.append(bytes)
+      updateRow(entry)
+      progress(entry, entry.offset, base, elapsed)
+    }
+    reading = false
+    if (run.reason) return
+    run.finishing = true
+    controls()
+    if (base < entry.size) log(`本次接收 ${entry.size - base} B · ${$('elapsed').textContent} · ${$('speed').textContent}`)
+    status(`SN ${entry.sn} 已收齐 ${entry.size} B，正在回读校验…`)
+    await disk.verify()
+  } finally {
+    if (reading && !run.revoked && !client.closed) {
+      run.finishing = true
+      controls()
+      await client.stop()
+    }
+  }
+}
+
+async function download() {
+  const client = session
+  // 抢占、暂停或传输出错后，即便仍在同一连接，SN 指向的录音也可能已变更。
+  if (selected.recheck && selected.offset < selected.size) {
+    const key = selected.key
+    await refresh()
+    if (client.closed) return
+    if (selected?.key !== key) throw new Error('目标录音已变更，请重新选择')
+  }
+  const entry = selected
+  const run = {}
+  transfer = run
+  client.onStop = () => {
+    run.revoked = true
+    interrupt('设备主动停止下载')
+  }
+  controls()
+  status('正在核对已保存的连续前缀…')
+  try {
+    await withRecording(client, entry, disk => receiveFile(client, entry, run, disk))
+  } catch (error) {
+    if (!run.reason) throw error
+  } finally {
+    client.onStop = null
+    transfer = null
+    updateRow(entry)
+    $('durable').textContent = format.format(entry.offset) + ' B'
+    if (run.reason) {
+      status(`${run.reason} · SN ${entry.sn} 已持久化 ${entry.offset} B`)
+      if (run.reason === '已取消下载') selectEntry(null)
+    }
+  }
+  if (run.reason || client.closed) return
+  const handle = await client.directory.getFileHandle(entry.key + '.raw')
+  const file = await handle.getFile()
+  if (client.closed) return
+  if (file.size !== entry.size) throw new Error('本机录音长度已变化，请重新校验')
+  $('export').href = URL.createObjectURL(file)
+  $('export').download = `record-${entry.sn}.raw`
+  $('export').hidden = false
+  status(`SN ${entry.sn} 整文件 CRC32 ${hex32(entry.crc)} 校验通过`, 'pass')
+}
+
+async function clearLocal() {
+  const entry = selected
+  if (!confirm(`清除本机 SN ${entry.sn} 的 ${entry.offset} 字节？耳机保留源文件。`)) return
+  clearExport()
+  await withRecording(session, entry, disk => disk.reset())
+  updateRow(entry)
+  if (session.closed) return
+  selectEntry(entry)
+  status(`已清除本机 SN ${entry.sn} 的数据`)
+}
+
+async function operate(task) {
+  if (busy) return
+  busy = true
+  controls()
+  try {
+    await task()
+  } catch (error) {
+    const messages = {
+      NotFoundError: '设备选择已取消，或找不到所需的蓝牙服务或文件',
+      NoModificationAllowedError: '该录音正由其他页面写入，请先结束另一笔下载',
+      QuotaExceededError: '浏览器存储空间不足，请释放本机空间后续传'
+    }
+    status(messages[error.name] ?? error.message, 'error')
+  } finally {
+    releaseSession()
+    busy = false
+    controls()
+  }
+}
+
+$('connect').onclick = () => operate(connect)
+$('disconnect').onclick = () => session?.close()
+$('refresh').onclick = () => operate(refresh)
+$('start').onclick = () => operate(download)
+$('pause').onclick = () => interrupt('已暂停')
+$('cancel').onclick = () => interrupt('已取消下载')
+$('reset').onclick = () => operate(clearLocal)
+window.addEventListener('pagehide', () => {
+  $('payload').value = ''
+  session?.close()
+  clearExport()
+})
+
+if (!window.isSecureContext) {
+  status('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开页面', 'error')
+} else if (!navigator.bluetooth?.requestDevice) {
+  status('当前浏览器未提供 Web Bluetooth，请使用支持蓝牙的 Chrome', 'error')
+} else if (!navigator.storage?.getDirectory || !window.Worker) {
+  status('浏览器缺少 OPFS 文件支持，请使用新版 Chrome', 'error')
+}
+$('connect').disabled = $('message').dataset.state === 'error'
+</script>
+<script type="module">
+// USB-ECM e44e459 · 独立测速对照
 const button = document.querySelector('#run')
 const record = document.querySelector('#record')
 const file = document.querySelector('#file')
@@ -79,7 +963,6 @@ const rate = document.querySelector('#rate')
 const time = document.querySelector('#time')
 const digest = document.querySelector('#digest')
 const expected = '47997a0a5457549c0d627ea2df3ab88f00d13a4c0a455b185b6f3b0085330535'
-const format = new Intl.NumberFormat('zh-CN')
 const transferSize = 16000
 let temporaryRecording
 
@@ -104,37 +987,6 @@ function matchesVendor(iface) {
   return ['in', 'out'].every(direction => alt.endpoints.some(ep =>
     ep.direction === direction && ep.type === 'bulk' &&
     ep.endpointNumber === 1 && ep.packetSize === 64))
-}
-
-async function timed(transfer) {
-  let timer
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('15 秒无响应')), 15000)
-  })
-  try {
-    return await Promise.race([transfer, timeout])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-const crcTable = (() => {
-  const table = new Uint32Array(256)
-  for (let n = 0; n < table.length; n++) {
-    let value = n
-    for (let bit = 0; bit < 8; bit++) {
-      value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0)
-    }
-    table[n] = value
-  }
-  return table
-})()
-
-function updateCrc32(crc, bytes) {
-  for (let i = 0; i < bytes.length; i++) {
-    crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 0xff]
-  }
-  return crc
 }
 
 // GET returns whole 64-byte packets, exactly one SHA-256 block each.
@@ -415,7 +1267,7 @@ window.addEventListener('pagehide', event => {
 if (!window.isSecureContext) {
   report('请通过 HTTPS 或手机本机的 http://127.0.0.1 打开测试页。', 'error')
 } else if (!navigator.usb) {
-  report('当前浏览器未提供 WebUSB。请使用支持 WebUSB 的 Chrome，或改用 Termux 脚本。', 'error')
+  report('当前浏览器未提供 WebUSB。请使用支持 WebUSB 的 Chrome。', 'error')
 } else {
   report('WebUSB 可用。耳机切换到 BULK 模式后即可开始。')
   button.disabled = false
