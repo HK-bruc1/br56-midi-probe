@@ -160,8 +160,13 @@
         <div><dt>本次接收用时</dt><dd id="elapsed">—</dd></div>
       </dl>
       <p id="checksum"></p>
+      <p class="hint" id="wireHint" hidden>切换有线快传时耳机会重新连接 USB。请先暂停播放，通话和录音会中断下载。</p>
       <div class="actions">
         <button id="start">开始下载</button>
+        <button id="wired" class="secondary" hidden>有线快传</button>
+        <button id="wiredAll" class="secondary" hidden>有线下载全部未完成录音</button>
+        <button id="authorize" hidden>授权 USB 并下载</button>
+        <button id="leave" class="plain" hidden>退出有线快传</button>
         <button id="pause" hidden>暂停下载</button>
         <button id="cancel" class="secondary" hidden>取消下载</button>
         <a id="export" class="download" hidden>保存原始录音</a>
@@ -224,10 +229,10 @@ function uint32(value) {
 <script>
 const format = new Intl.NumberFormat('zh-CN')
 
-async function timed(transfer) {
+async function timed(transfer, ms = 15000) {
   let timer
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('15 秒无响应')), 15000)
+    timer = setTimeout(() => reject(new Error(ms / 1000 + ' 秒无响应')), ms)
   })
   try {
     return await Promise.race([transfer, timeout])
@@ -235,9 +240,20 @@ async function timed(transfer) {
     clearTimeout(timer)
   }
 }
+
+function matchesVendor(iface) {
+  const alt = iface.alternate
+  if (alt.alternateSetting !== 0 || alt.interfaceClass !== 0xff ||
+      alt.interfaceSubclass !== 0x26 || alt.interfaceProtocol !== 1) {
+    return false
+  }
+  return ['in', 'out'].every(direction => alt.endpoints.some(ep =>
+    ep.direction === direction && ep.type === 'bulk' &&
+    ep.endpointNumber === 1 && ep.packetSize === 64))
+}
 </script>
 <script type="module">
-// IKKO 固件 · BLE 录音同步
+// IKKO 固件 · 录音同步
 const uuid = {
   service: '06068d0c-6b97-11ef-b864-0240ac120002',
   rx: '06068d1c-6b97-11ef-b864-0241ac120002',
@@ -318,6 +334,7 @@ function binaryReply(command, fields, limit) {
 
 class RdxBle {
   constructor(device, onDisconnect) {
+    this.request = 0
     this.device = device
     this.onDisconnect = onDisconnect
     this.onLost = () => this.close()
@@ -373,6 +390,8 @@ class RdxBle {
       return
     }
     if (!this.pending || !bytes.length) return
+    if (this.request && this.pending.command !== 'T2B1' && isControl(bytes) &&
+        dataView(bytes).getUint32(8, true) <= this.request) return
     try {
       const value = this.pending.accept(bytes)
       if (value !== undefined) this.pending.resolve({ value })
@@ -393,8 +412,16 @@ class RdxBle {
     const reply = new Promise(resolve => { this.pending = { command, accept, resolve } })
     let result
     try {
-      result = await timed(this.write(data).then(() => reply))
+      if (command === 'T2B1') {
+        // 只有写入完成后仍缺回执，才允许产品适配器重发同一请求。
+        await timed(this.write(data), 2500)
+        result = await timed(reply, 2500).catch(() => null)
+        if (!result) return null
+      } else {
+        result = await timed(this.write(data).then(() => reply))
+      }
     } catch (error) {
+      if (command === 'T2B1') throw error
       const stage = command === 'appkey' ? '鉴权（单次写入 45 字节）' : command
       const message = stage + ' 通信失败，' + error.message
       this.close(message)
@@ -406,9 +433,35 @@ class RdxBle {
     return result.value
   }
 
-  async stop() {
-    await this.exchange('filecmd', '*APP#filecmd#0#', () => undefined)
-    log('收到 filecmd 停止回执')
+  // 一次读取持有自己的基准偏移和包号。先中断等待，再等 exchange 让出发送槽。
+  openRead(entry, base, signal, onStop) {
+    let pack = 1
+    let revoked = false
+    let finished = false
+    const cancelPending = () => {
+      if (this.pending?.command === 'opusfile') this.interrupt(signal.reason)
+    }
+    signal.addEventListener('abort', cancelPending)
+    this.onStop = () => {
+      revoked = true
+      onStop('设备主动停止下载')
+    }
+    return {
+      next: async () => {
+        const offset = base + (pack - 1) * fileBlock
+        const bytes = await this.block(entry, base, pack)
+        finished = offset + bytes.length === entry.size
+        pack++
+        return { offset, bytes }
+      },
+      stop: async () => {
+        signal.removeEventListener('abort', cancelPending)
+        this.onStop = null
+        if (finished || revoked || this.closed) return
+        await this.exchange('filecmd', '*APP#filecmd#0#', () => undefined)
+        log('收到 filecmd 停止回执')
+      }
+    }
   }
 
   async list() {
@@ -465,6 +518,242 @@ class RdxBle {
       throw new Error('录音包数或长度与清单不一致，请刷新清单')
     }
     return data
+  }
+}
+
+const wireCommand = { caps: 1, enter: 2, status: 3, grant: 4, stop: 5, leave: 6 }
+const wirePhase = ['普通 USB', '等待音频或存储空闲', '正在重枚举', '等待 USB 授权', '有线通道就绪',
+  '正在读取', '正在释放读取', '等待恢复普通布局', '普通 USB 正在重枚举', 'USB 不可用，请重插']
+const wireError = ['成功', '设备忙', '参数无效', '批次或授权已失效', '授权失败', '授权已过期',
+  '读取已中断', '设备读写失败', '设备内存不足', '录音身份不匹配', '设备等待超时']
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const dataView = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+const isControl = bytes => bytes.length >= 20 && bytes[0] === 84 && bytes[1] === 50 &&
+  bytes[2] === 66 && bytes[3] === 49 && bytes[4] >= 129 && bytes[4] <= 134
+
+function wireFailure(code) {
+  return new Error('有线快传 · ' + (wireError[code] || `错误 ${code}`))
+}
+
+class UsbBulk {
+  constructor(client, queue) {
+    this.client = client
+    this.queue = queue
+    this.batch = 0
+    this.share = crypto.getRandomValues(new Uint8Array(32))
+  }
+
+  async control(op, body = new Uint8Array()) {
+    const request = ++this.client.request
+    const packet = new Uint8Array(16 + body.length)
+    packet.set(encode.encode('T2B1'))
+    packet[4] = op
+    dataView(packet).setUint32(8, request, true)
+    dataView(packet).setUint32(12, this.batch, true)
+    packet.set(body, 16)
+    const accept = bytes => {
+      if (!isControl(bytes) || bytes[4] !== (op | 128)) return
+      if (dataView(bytes).getUint32(8, true) === request) return bytes.slice()
+    }
+    let reply
+    try {
+      const exchange = () => this.client.exchange('T2B1', packet, accept)
+      reply = await exchange()
+      if (!reply && op === wireCommand.caps) throw new Error('有线扩展无响应，可使用 BLE 继续下载')
+      if (!reply && (!this.cancelled || op === wireCommand.leave)) {
+        log(`有线命令 ${op} 回执超时，按原请求号 ${request} 重发`)
+        reply = await exchange()
+      }
+      if (!reply) throw new Error('有线命令无响应，本次快传已停止')
+    } catch (error) {
+      // 已知批次由外层发送 LEAVE。进入或退出本身失联时，用断连撤销授权。
+      if (this.client.closed || (op !== wireCommand.enter && op !== wireCommand.leave)) throw error
+      const message = '有线批次状态无法确认，已断开蓝牙，请重新连接'
+      this.client.close(message)
+      throw new Error(message)
+    } finally {
+      packet.fill(0)
+    }
+    if (reply[5]) throw wireFailure(reply[5])
+    const view = dataView(reply)
+    const batch = view.getUint32(12, true)
+    if (this.batch && this.batch !== batch) throw wireFailure(3)
+    const phase = reply[6]
+    if (phase !== this.phase) log(`USB 批次 ${batch} · ${wirePhase[phase]}`)
+    this.phase = phase
+    return { batch, phase, reason: reply[7], id: view.getUint32(16, true), body: reply.subarray(20) }
+  }
+
+  async enter() {
+    const caps = await this.control(wireCommand.caps)
+    if (caps.phase === 9) throw new Error(wirePhase[9])
+    if (caps.body[0] !== 1 || (caps.body[1] & 7) !== 7) throw new Error('固件不支持此版本有线快传')
+    if (this.cancelled) return
+    const entered = await this.control(wireCommand.enter, this.share)
+    if (!entered.batch || entered.body.length !== 16) throw wireFailure(2)
+    this.batch = entered.batch
+    this.nonce = entered.body
+    const deadline = performance.now() + 42000
+    while (!this.cancelled && performance.now() < deadline) {
+      const state = await this.control(wireCommand.status)
+      if (state.phase === 3) {
+        status(`有线批次 ${this.batch} 已配置，请在 60 秒内授权并下载 ${this.queue.length} 条录音`)
+        return
+      }
+      if (![1, 2].includes(state.phase)) throw wireFailure(state.reason || 6)
+      const activity = ['', '播放', '麦克风开启', '通话', '录音', '升级', '存储占用'][state.body[2]]
+      status(activity ? '等待设备空闲 · ' + activity : wirePhase[state.phase] + '…')
+      await delay(300)
+    }
+    if (!this.cancelled) throw wireFailure(10)
+  }
+
+  async bind() {
+    this.device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
+    if (this.client.closed) throw new Error('蓝牙已断开')
+    await timed(this.device.open())
+    if (!this.device.configuration) await timed(this.device.selectConfiguration(1))
+    const vendor = this.device.configuration.interfaces.find(matchesVendor)
+    if (!vendor) throw new Error('未找到 FF/26/01 接口，请选择已进入有线批次的耳机')
+    await timed(this.device.claimInterface(vendor.interfaceNumber))
+    const state = await this.control(wireCommand.status)
+    if (state.phase !== 3) throw wireFailure(state.reason || 3)
+
+    const salt = crypto.getRandomValues(new Uint8Array(32))
+    const info = new Uint8Array(24)
+    info.set(encode.encode('T2U1'))
+    dataView(info).setUint32(4, this.batch, true)
+    info.set(this.nonce, 8)
+    const ikm = await crypto.subtle.importKey('raw', this.share, 'HKDF', false, ['deriveBits'])
+    this.share.fill(0)
+    const raw = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt, info }, ikm, 384))
+    this.aes = await crypto.subtle.importKey('raw', raw.subarray(0, 16), 'AES-CTR', false, ['decrypt'])
+    this.mac = await crypto.subtle.importKey('raw', raw.subarray(16),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+    raw.fill(0)
+    await this.send(1, salt)
+    await this.receive(0x81, 0)
+    log(`USB 批次 ${this.batch} 已绑定 · 接口 ${vendor.interfaceNumber}`)
+  }
+
+  async send(type, body, file) {
+    const packet = new Uint8Array(96)
+    const view = dataView(packet)
+    packet.set(encode.encode('T2U1'))
+    packet[4] = type
+    view.setUint16(6, 32, true)
+    view.setUint32(8, this.batch, true)
+    if (file) {
+      view.setUint32(12, file.id, true)
+      view.setUint32(16, file.sn, true)
+      view.setUint32(20, file.offset, true)
+      view.setUint32(24, file.size, true)
+      view.setUint32(28, file.crc, true)
+    }
+    packet.set(body, 32)
+    packet.set(new Uint8Array(await crypto.subtle.sign('HMAC', this.mac, packet.subarray(0, 64))), 64)
+    const result = await timed(this.device.transferOut(1, packet))
+    if (result.status !== 'ok' || result.bytesWritten !== packet.length) throw wireFailure(7)
+  }
+
+  async receive(type, count, file) {
+    const frame = new Uint8Array(64 + count)
+    let at = 0
+    while (at < frame.length) {
+      const { status: result, data } = await timed(this.device.transferIn(1, frame.length - at))
+      if (result !== 'ok' || !data?.byteLength) throw wireFailure(6)
+      frame.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), at)
+      at += data.byteLength
+    }
+    const view = dataView(frame)
+    const valid = await crypto.subtle.verify('HMAC', this.mac, frame.subarray(-32), frame.subarray(0, -32))
+    if (!valid || decode.decode(frame.subarray(0, 4)) !== 'T2U1' || frame[4] !== type ||
+        view.getUint16(6, true) !== count || view.getUint32(8, true) !== this.batch ||
+        view.getUint32(12, true) !== (file?.id ?? 0) || view.getUint32(16, true) !== (file?.sn ?? 0) ||
+        view.getUint32(20, true) !== (file?.offset ?? 0) || view.getUint32(24, true) !== (file?.size ?? 0) ||
+        view.getUint32(28, true) !== (file?.crc ?? 0)) throw new Error('USB 帧校验失败，请重新授权')
+    if (frame[5]) throw wireFailure(frame[5])
+    if (!count) return
+    const counter = new Uint8Array(16)
+    counter.set(frame.subarray(8, 16))
+    counter.set(frame.subarray(20, 24), 8)
+    return new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-CTR', counter, length: 32 }, this.aes, frame.subarray(32, -32)))
+  }
+
+  async openRead(entry, offset, signal) {
+    const name = encode.encode(entry.name)
+    if (name.length > 63) throw new Error('录音名称超过 63 字节')
+    const body = new Uint8Array(16 + name.length)
+    const view = dataView(body)
+    view.setUint32(0, entry.sn, true)
+    view.setUint32(4, entry.size, true)
+    view.setUint32(8, entry.crc, true)
+    view.setUint32(12, offset, true)
+    body.set(name, 16)
+    const grant = await this.control(wireCommand.grant, body)
+    if (!grant.id || grant.body.length !== 16) throw wireFailure(4)
+    const file = { sn: entry.sn, size: entry.size, crc: entry.crc, id: grant.id, offset }
+    log(`USB 读取 ${file.id} · SN ${file.sn} · ${offset} B`)
+    const abort = () => this.closeDevice()
+    signal.addEventListener('abort', abort)
+    const stop = async () => {
+      signal.removeEventListener('abort', abort)
+      if (this.client.closed) return
+      // 已收齐时让设备处理末帧完成事件，STOP 仅用于撤销未完成的读取。
+      const complete = file.offset === file.size
+      let state
+      if (complete) {
+        state = await this.control(wireCommand.status)
+      } else {
+        const target = new Uint8Array(4)
+        dataView(target).setUint32(0, file.id, true)
+        state = await this.control(wireCommand.stop, target)
+      }
+      const deadline = performance.now() + 16000
+      while ([5, 6].includes(state.phase)) {
+        if (performance.now() >= deadline) throw wireFailure(10)
+        await delay(60)
+        state = await this.control(wireCommand.status)
+      }
+      if (state.id !== file.id) throw wireFailure(3)
+      if (!signal.aborted && state.reason && (complete || state.reason !== 6)) throw wireFailure(state.reason)
+    }
+    try {
+      signal.throwIfAborted()
+      await this.send(2, grant.body, file)
+      await this.receive(0x82, 0, file)
+    } catch (error) {
+      await stop()
+      throw error
+    }
+    return {
+      next: async () => {
+        const offset = file.offset
+        const bytes = await this.receive(0x83, Math.min(4096, file.size - offset), file)
+        file.offset += bytes.length
+        return { offset, bytes }
+      },
+      stop
+    }
+  }
+
+  async closeDevice() {
+    if (this.device?.opened) await this.device.close().catch(() => {})
+  }
+
+  async leave() {
+    this.share.fill(0)
+    try {
+      if (this.batch && !this.client.closed) {
+        const state = await this.control(wireCommand.leave)
+        if (state.phase === 7) log('已撤销有线批次，音频空闲后恢复普通布局')
+      }
+    } finally {
+      await this.closeDevice()
+      this.aes = this.mac = null
+    }
   }
 }
 
@@ -725,19 +1014,26 @@ function controls() {
   $('prefix').disabled = busy
   $('payload').disabled = busy
   $('library').hidden = !ready
-  $('refresh').disabled = busy
-  for (const button of $('items').children) button.disabled = busy
+  $('refresh').disabled = busy || !!wired
+  for (const button of $('items').children) button.disabled = busy || !!wired
   $('transfer').hidden = !selected
   if (!selected) return
   const active = !!transfer
   $('pause').hidden = !active
   $('cancel').hidden = !active
-  $('pause').disabled = $('cancel').disabled = !!transfer?.reason || !!transfer?.finishing
-  $('start').hidden = active || !$('export').hidden
+  $('pause').disabled = $('cancel').disabled = !!transfer?.controller.signal.aborted || !!transfer?.finishing
+  const usb = navigator.usb?.requestDevice && crypto.subtle && !active && !wired
+  $('wired').hidden = !usb || selected.offset === selected.size
+  $('wiredAll').hidden = !usb || entries.filter(entry => entry.offset < entry.size).length < 2
+  $('wireHint').hidden = $('wired').hidden && $('wiredAll').hidden
+  $('wired').disabled = $('wiredAll').disabled = busy
+  $('authorize').hidden = !wired || busy
+  $('leave').hidden = !wired || !!wired.running
+  $('start').hidden = active || !!wired || !$('export').hidden
   $('start').disabled = busy
   $('start').textContent = selected.offset === selected.size ? '校验并导出'
     : selected.offset ? '继续下载' : '开始下载'
-  $('reset').hidden = busy || !selected.offset
+  $('reset').hidden = busy || !!wired || !selected.offset
   $('reset').textContent = selected.parts ? '清除临时缓存'
     : selected.offset === selected.size ? '清除本机副本' : '清除本机断点'
 }
@@ -821,7 +1117,8 @@ async function refresh() {
 }
 
 function disconnected(reason) {
-  if (transfer) transfer.reason = reason
+  interrupt(reason)
+  if (wired && !busy) void leaveWired()
   displayList([])
   status(reason)
   if (!busy) releaseSession()
@@ -864,51 +1161,52 @@ async function connect() {
 }
 
 function interrupt(reason) {
-  if (!transfer || transfer.reason) return
-  transfer.reason = reason
-  if (session.pending?.command === 'opusfile') session.interrupt(reason)
+  if (!transfer || transfer.controller.signal.aborted) return
+  transfer.controller.abort(reason)
   controls()
 }
 
-async function receiveFile(client, entry, run, disk) {
+async function receiveFile(channel, entry, run, disk) {
+  const { signal } = run.controller
+  if (signal.aborted) return
   const base = entry.offset
   progress(entry, base)
   const start = performance.now()
-  let reading = false
+  let read
   try {
     if (base < entry.size) {
       status(`SN ${entry.sn} 从 ${base} B 开始，请保持页面在前台`)
-    }
-    for (let pack = 1; entry.offset < entry.size; pack++) {
-      if (run.reason) return
-      reading = true
       entry.recheck = true
-      const bytes = await client.block(entry, base, pack)
-      if (run.reason) return
+      read = await channel.openRead(entry, base, signal, reason => {
+        if (transfer === run) interrupt(reason)
+      })
+    }
+    while (entry.offset < entry.size) {
+      if (signal.aborted) return
+      const { offset, bytes } = await read.next()
+      if (signal.aborted) return
+      if (offset !== entry.offset || !bytes.length || bytes.length > entry.size - offset) {
+        throw new Error('录音数据位置或长度错误，请从已保存的断点续传')
+      }
       const elapsed = (performance.now() - start) / 1000
-      if (pack === 1) log(`SN ${entry.sn} 首块 ${bytes.length} B · ${Math.round(elapsed * 1000)} ms`)
-      progress(entry, entry.offset + bytes.length, base, elapsed)
+      if (offset === base) log(`SN ${entry.sn} 首块 ${bytes.length} B · ${Math.round(elapsed * 1000)} ms`)
+      progress(entry, offset + bytes.length, base, elapsed)
       await disk.append(bytes)
       updateRow(entry)
       progress(entry, entry.offset, base, elapsed)
     }
-    reading = false
-    if (run.reason) return
+  } finally {
     run.finishing = true
     controls()
-    if (base < entry.size) log(`本次接收 ${entry.size - base} B · ${$('elapsed').textContent} · ${$('speed').textContent}`)
-    status(`SN ${entry.sn} 已收齐 ${entry.size} B，正在回读校验…`)
-    await disk.verify()
-  } finally {
-    if (reading && !run.revoked && !client.closed) {
-      run.finishing = true
-      controls()
-      await client.stop()
-    }
+    await read?.stop()
   }
+  if (signal.aborted) return
+  if (base < entry.size) log(`本次接收 ${entry.size - base} B · ${$('elapsed').textContent} · ${$('speed').textContent}`)
+  status(`SN ${entry.sn} 已收齐 ${entry.size} B，正在回读校验…`)
+  await disk.verify()
 }
 
-async function download() {
+async function download(channel = session) {
   const client = session
   // 抢占、暂停或传输出错后，即便仍在同一连接，SN 指向的录音也可能已变更。
   if (selected.recheck && selected.offset < selected.size) {
@@ -918,31 +1216,27 @@ async function download() {
     if (selected?.key !== key) throw new Error('目标录音已变更，请重新选择')
   }
   const entry = selected
-  const run = {}
+  const run = { controller: new AbortController() }
+  const { signal } = run.controller
   transfer = run
-  client.onStop = () => {
-    run.revoked = true
-    interrupt('设备主动停止下载')
-  }
   controls()
   status('正在核对已保存的连续前缀…')
   try {
-    await withRecording(client, entry, disk => receiveFile(client, entry, run, disk))
+    await withRecording(client, entry, disk => receiveFile(channel, entry, run, disk))
   } catch (error) {
-    if (!run.reason) throw error
+    if (!signal.aborted) throw error
   } finally {
-    client.onStop = null
     transfer = null
     updateRow(entry)
     $('durable').textContent = format.format(entry.offset) + ' B'
-    if (run.reason) {
+    if (signal.aborted) {
       const saved = client.closed && entry.parts ? '临时缓存已释放'
         : `${$('savedLabel').textContent} ${entry.offset} B`
-      status(`${run.reason} · SN ${entry.sn} ${saved}`)
-      if (run.reason === '已取消下载') selectEntry(null)
+      status(`${signal.reason} · SN ${entry.sn} ${saved}`)
+      if (signal.reason === '已取消下载') selectEntry(null)
     }
   }
-  if (run.reason || client.closed) return
+  if (signal.aborted || client.closed) return
   let file
   if (entry.parts) {
     file = new Blob(entry.parts)
@@ -956,6 +1250,59 @@ async function download() {
   $('export').download = `record-${entry.sn}.raw`
   $('export').hidden = false
   status(`SN ${entry.sn} 整文件 CRC32 ${hex32(entry.crc)} 校验通过`, 'pass')
+  return true
+}
+
+let wired
+
+async function leaveWired() {
+  const channel = wired
+  if (!channel) return
+  wired = null
+  clearTimeout(channel.expiry)
+  await channel.leave()
+}
+
+async function prepareWired(all) {
+  const queue = all ? [selected, ...entries.filter(item => item !== selected)]
+    .filter(item => item.offset < item.size) : [selected]
+  wired = new UsbBulk(session, queue.map(item => item.key))
+  controls()
+  status('正在查询有线快传能力…')
+  try {
+    await wired.enter()
+    if (wired.cancelled) {
+      await leaveWired()
+      status('已取消有线快传')
+      return
+    }
+    wired.expiry = setTimeout(() => operate(async () => {
+      await leaveWired()
+      status('等待 USB 授权超时，可重新申请或通过 BLE 继续下载')
+    }), 60000)
+  } catch (error) {
+    await leaveWired()
+    throw error
+  }
+}
+
+async function runWired() {
+  const channel = wired
+  clearTimeout(channel.expiry)
+  channel.running = true
+  controls()
+  try {
+    await channel.bind()
+    for (const key of channel.queue) {
+      const entry = entries.find(item => item.key === key)
+      if (!entry) throw new Error('录音清单已变化，请刷新后重新选择')
+      selectEntry(entry)
+      if (!await download(channel)) return
+    }
+    if (channel.queue.length > 1) status(`${channel.queue.length} 条录音均已通过整文件 CRC32 校验`, 'pass')
+  } finally {
+    await leaveWired()
+  }
 }
 
 async function clearLocal() {
@@ -993,6 +1340,16 @@ $('connect').onclick = () => operate(connect)
 $('disconnect').onclick = () => session?.close()
 $('refresh').onclick = () => operate(refresh)
 $('start').onclick = () => operate(download)
+$('wired').onclick = () => operate(() => prepareWired(false))
+$('wiredAll').onclick = () => operate(() => prepareWired(true))
+$('authorize').onclick = () => operate(runWired)
+$('leave').onclick = () => {
+  if (busy) wired.cancelled = true
+  else operate(async () => {
+    await leaveWired()
+    status('已退出有线快传')
+  })
+}
 $('pause').onclick = () => interrupt('已暂停')
 $('cancel').onclick = () => interrupt('已取消下载')
 $('reset').onclick = () => operate(clearLocal)
@@ -1036,17 +1393,6 @@ function showProgress(received, elapsed) {
   count.textContent = format.format(received)
   rate.textContent = elapsed ? format.format(Math.round(received / elapsed)) + ' B/s' : '—'
   time.textContent = elapsed ? elapsed.toFixed(3) + ' 秒' : '—'
-}
-
-function matchesVendor(iface) {
-  const alt = iface.alternate
-  if (alt.alternateSetting !== 0 || alt.interfaceClass !== 0xff ||
-      alt.interfaceSubclass !== 0x26 || alt.interfaceProtocol !== 1) {
-    return false
-  }
-  return ['in', 'out'].every(direction => alt.endpoints.some(ep =>
-    ep.direction === direction && ep.type === 'bulk' &&
-    ep.endpointNumber === 1 && ep.packetSize === 64))
 }
 
 // GET returns whole 64-byte packets, exactly one SHA-256 block each.
