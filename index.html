@@ -61,16 +61,16 @@
     }
     button:hover:enabled, .download:hover { filter: brightness(.93); }
     button:disabled { opacity: .52; cursor: default; }
-    .secondary, #run { background: var(--tint); color: #145946; }
+    .secondary { background: var(--tint); color: #145946; }
     .plain { padding: 9px 0; background: none; color: var(--teal); font-size: 14px; flex-shrink: 0; }
     #reset { color: var(--error); }
-    #connect, #run, #record { margin-top: 14px; width: 100%; }
+    #connect { margin-top: 14px; width: 100%; }
     #device { overflow-wrap: anywhere; }
     .actions { margin-top: 16px; }
     .actions > * { flex: 1; }
-    dt, small, .hint, #file { font-size: 14px; color: var(--muted); font-weight: 400; }
+    dt, small, .hint { font-size: 14px; color: var(--muted); font-weight: 400; }
     .hint { margin-top: 4px; }
-    #message, #status { margin-top: 14px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+    #message { margin-top: 14px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
     [data-state="error"] { color: var(--error) !important; }
     [data-state="pass"] { color: var(--teal) !important; font-weight: 600; }
     #items { margin: 10px -6px 0; max-height: 270px; overflow: auto; scrollbar-width: thin; }
@@ -97,13 +97,11 @@
     progress::-webkit-progress-value { background: #008572; border-radius: 9px; }
     dl { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; margin: 14px 0; }
     dd { margin: 2px 0 0; font-weight: 600; }
-    #checksum, #digest, #events { font: 13px/1.65 "IBM Plex Mono", monospace; overflow-wrap: anywhere; }
+    #checksum, #events { font: 13px/1.65 "IBM Plex Mono", monospace; overflow-wrap: anywhere; }
     details { padding-block: 0; }
     summary { padding: 16px 0; cursor: pointer; color: var(--muted); font-size: 15px; font-weight: 600; }
     details[open] { padding-bottom: 18px; }
     #events { white-space: pre-wrap; margin: 0; max-height: 240px; overflow-y: auto; }
-    #save { color: var(--teal); font-weight: 600; }
-    #file, #digest { margin: 12px 0 0; }
     @media (max-width: 520px) {
       main { margin-top: 18px; }
       header { margin-bottom: 12px; }
@@ -178,22 +176,6 @@
     <summary>联调日志</summary>
     <pre id="events"></pre>
   </details>
-  <details>
-    <summary>USB Bulk 对照测速</summary>
-    <p class="hint">仅用于 USB-ECM 测试固件。切换到 BULK 布局后，选择耳机并授权 USB 访问。</p>
-    <p id="file">最新录音</p>
-    <div class="meter"><strong id="count">0</strong><small id="total">字节</small></div>
-    <progress id="progress" max="14400000" value="0" aria-label="USB 已接收字节"></progress>
-    <dl>
-      <div><dt>平均速度</dt><dd id="rate">—</dd></div>
-      <div><dt>接收用时</dt><dd id="time">—</dd></div>
-    </dl>
-    <button id="record" disabled>接收最新录音并测速</button>
-    <button id="run" disabled>合成数据对照测速 · 14.4 MB</button>
-    <p id="status" role="status"></p>
-    <p id="digest" hidden></p>
-    <a id="save" hidden>保存录音</a>
-  </details>
 </main>
 <script id="shared">
 'use strict'
@@ -226,7 +208,7 @@ function uint32(value) {
 }
 
 </script>
-<script>
+<script type="module">
 const format = new Intl.NumberFormat('zh-CN')
 
 async function timed(transfer, ms = 15000) {
@@ -251,8 +233,7 @@ function matchesVendor(iface) {
     ep.direction === direction && ep.type === 'bulk' &&
     ep.endpointNumber === 1 && ep.packetSize === 64))
 }
-</script>
-<script type="module">
+
 // IKKO 固件 · 录音同步
 const uuid = {
   service: '06068d0c-6b97-11ef-b864-0240ac120002',
@@ -522,6 +503,11 @@ class RdxBle {
 }
 
 const wireCommand = { caps: 1, enter: 2, status: 3, grant: 4, stop: 5, leave: 6 }
+const framePayload = 4096
+const frameOverhead = 64
+// 一次 IN 最多三帧（12,480 B），低于 MVP 验证过的 16,000 B 请求长度。
+const inPayload = 3 * framePayload
+const writePayload = 8 * inPayload
 const wirePhase = ['普通 USB', '等待音频或存储空闲', '正在重枚举', '等待 USB 授权', '有线通道就绪',
   '正在读取', '正在释放读取', '等待恢复普通布局', '普通 USB 正在重枚举', 'USB 不可用，请重插']
 const wireError = ['成功', '设备忙', '参数无效', '批次或授权已失效', '授权失败', '授权已过期',
@@ -633,7 +619,7 @@ class UsbBulk {
       { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
     raw.fill(0)
     await this.send(1, salt)
-    await this.receive(0x81, 0)
+    await this.decodeFrame(await this.readWire(frameOverhead), 0x81)
     log(`USB 批次 ${this.batch} 已绑定 · 接口 ${vendor.interfaceNumber}`)
   }
 
@@ -657,21 +643,44 @@ class UsbBulk {
     if (result.status !== 'ok' || result.bytesWritten !== packet.length) throw wireFailure(7)
   }
 
-  async receive(type, count, file) {
-    const frame = new Uint8Array(64 + count)
-    let at = 0
-    while (at < frame.length) {
-      const { status: result, data } = await timed(this.device.transferIn(1, frame.length - at))
-      if (result !== 'ok' || !data?.byteLength) throw wireFailure(6)
-      frame.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), at)
-      at += data.byteLength
+  async readIn(length, stats) {
+    const start = performance.now()
+    const { status, data } = await timed(this.device.transferIn(1, length))
+    if (status !== 'ok' || !data?.byteLength || data.byteLength > length) throw wireFailure(6)
+    if (stats) {
+      if (stats.calls) stats.gapMs += start - stats.last
+      stats.calls++
+      stats.last = performance.now()
+      stats.inMs += stats.last - start
     }
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  }
+
+  async readWire(length, signal, stats, decoding) {
+    // 始终只有一个 IN 在途。上一组校验失败时，当前 IN 的结果作废，停止补读。
+    signal?.throwIfAborted()
+    const [first] = await Promise.all([this.readIn(length, stats), decoding])
+    if (first.length === length) return first
+    const wire = new Uint8Array(length)
+    wire.set(first)
+    let at = first.length
+    while (at < length) {
+      signal?.throwIfAborted()
+      const part = await this.readIn(length - at, stats)
+      wire.set(part, at)
+      at += part.length
+    }
+    return wire
+  }
+
+  async decodeFrame(frame, type, file, offset = file?.offset ?? 0) {
+    const count = frame.length - frameOverhead
     const view = dataView(frame)
     const valid = await crypto.subtle.verify('HMAC', this.mac, frame.subarray(-32), frame.subarray(0, -32))
     if (!valid || decode.decode(frame.subarray(0, 4)) !== 'T2U1' || frame[4] !== type ||
         view.getUint16(6, true) !== count || view.getUint32(8, true) !== this.batch ||
         view.getUint32(12, true) !== (file?.id ?? 0) || view.getUint32(16, true) !== (file?.sn ?? 0) ||
-        view.getUint32(20, true) !== (file?.offset ?? 0) || view.getUint32(24, true) !== (file?.size ?? 0) ||
+        view.getUint32(20, true) !== offset || view.getUint32(24, true) !== (file?.size ?? 0) ||
         view.getUint32(28, true) !== (file?.crc ?? 0)) throw new Error('USB 帧校验失败，请重新授权')
     if (frame[5]) throw wireFailure(frame[5])
     if (!count) return
@@ -680,6 +689,16 @@ class UsbBulk {
     counter.set(frame.subarray(20, 24), 8)
     return new Uint8Array(await crypto.subtle.decrypt(
       { name: 'AES-CTR', counter, length: 32 }, this.aes, frame.subarray(32, -32)))
+  }
+
+  async decodeGroup(wire, file, offset, output) {
+    let at = 0
+    for (let i = 0; i < output.length; i += framePayload) {
+      const length = frameOverhead + Math.min(framePayload, output.length - i)
+      const frame = wire.subarray(at, at + length)
+      output.set(await this.decodeFrame(frame, 0x83, file, offset + i), i)
+      at += length
+    }
   }
 
   async openRead(entry, offset, signal) {
@@ -695,11 +714,15 @@ class UsbBulk {
     const grant = await this.control(wireCommand.grant, body)
     if (!grant.id || grant.body.length !== 16) throw wireFailure(4)
     const file = { sn: entry.sn, size: entry.size, crc: entry.crc, id: grant.id, offset }
+    const stats = { calls: 0, inMs: 0, gapMs: 0, last: 0 }
     log(`USB 读取 ${file.id} · SN ${file.sn} · ${offset} B`)
     const abort = () => this.closeDevice()
     signal.addEventListener('abort', abort)
     const stop = async () => {
       signal.removeEventListener('abort', abort)
+      if (stats.calls) {
+        log(`USB 读取 ${file.id} · 数据 IN ${stats.calls} 次 · 等待 ${Math.round(stats.inMs)} ms · 请求间隔合计 ${Math.round(stats.gapMs)} ms`)
+      }
       if (this.client.closed) return
       // 已收齐时让设备处理末帧完成事件，STOP 仅用于撤销未完成的读取。
       const complete = file.offset === file.size
@@ -723,17 +746,28 @@ class UsbBulk {
     try {
       signal.throwIfAborted()
       await this.send(2, grant.body, file)
-      await this.receive(0x82, 0, file)
+      await this.decodeFrame(await this.readWire(frameOverhead, signal), 0x82, file)
     } catch (error) {
       await stop()
       throw error
     }
     return {
       next: async () => {
-        const offset = file.offset
-        const bytes = await this.receive(0x83, Math.min(4096, file.size - offset), file)
+        // 首帧立即交给公共任务，之后每 96 KiB 或文件尾提交一次连续前缀。
+        const start = file.offset
+        const limit = start === offset ? framePayload : writePayload
+        const bytes = new Uint8Array(Math.min(limit, file.size - start))
+        let decoding
+        for (let i = 0; i < bytes.length; i += inPayload) {
+          const group = bytes.subarray(i, i + inPayload)
+          const length = group.length + Math.ceil(group.length / framePayload) * frameOverhead
+          const wire = await this.readWire(length, signal, stats, decoding)
+          signal.throwIfAborted()
+          decoding = this.decodeGroup(wire, file, start + i, group)
+        }
+        await decoding
         file.offset += bytes.length
-        return { offset, bytes }
+        return { offset: start, bytes }
       },
       stop
     }
@@ -1173,6 +1207,8 @@ async function receiveFile(channel, entry, run, disk) {
   progress(entry, base)
   const start = performance.now()
   let read
+  let writes = 0
+  let writeMs = 0
   try {
     if (base < entry.size) {
       status(`SN ${entry.sn} 从 ${base} B 开始，请保持页面在前台`)
@@ -1191,13 +1227,20 @@ async function receiveFile(channel, entry, run, disk) {
       const elapsed = (performance.now() - start) / 1000
       if (offset === base) log(`SN ${entry.sn} 首块 ${bytes.length} B · ${Math.round(elapsed * 1000)} ms`)
       progress(entry, offset + bytes.length, base, elapsed)
+      const beforeWrite = performance.now()
       await disk.append(bytes)
+      writeMs += performance.now() - beforeWrite
+      writes++
       updateRow(entry)
       progress(entry, entry.offset, base, elapsed)
     }
   } finally {
     run.finishing = true
     controls()
+    if (writes) {
+      const action = entry.parts ? '缓存' : '写入回读'
+      log(`SN ${entry.sn} · ${action} ${writes} 次 · 合计 ${Math.round(writeMs)} ms · 断点 ${entry.offset} B`)
+    }
     await read?.stop()
   }
   if (signal.aborted) return
@@ -1365,320 +1408,6 @@ if (!window.isSecureContext) {
   status('当前浏览器未提供 Web Bluetooth，请使用支持蓝牙的 Chrome 或 Edge', 'error')
 }
 $('connect').disabled = $('message').dataset.state === 'error'
-</script>
-<script type="module">
-// USB-ECM e44e459 · 独立测速对照
-const button = document.querySelector('#run')
-const record = document.querySelector('#record')
-const file = document.querySelector('#file')
-const total = document.querySelector('#total')
-const save = document.querySelector('#save')
-const statusLine = document.querySelector('#status')
-const progress = document.querySelector('#progress')
-const count = document.querySelector('#count')
-const rate = document.querySelector('#rate')
-const time = document.querySelector('#time')
-const digest = document.querySelector('#digest')
-const expected = '47997a0a5457549c0d627ea2df3ab88f00d13a4c0a455b185b6f3b0085330535'
-const transferSize = 16000
-let temporaryRecording
-
-function report(message, state = '') {
-  statusLine.textContent = message
-  statusLine.dataset.state = state
-}
-
-function showProgress(received, elapsed) {
-  progress.value = received
-  count.textContent = format.format(received)
-  rate.textContent = elapsed ? format.format(Math.round(received / elapsed)) + ' B/s' : '—'
-  time.textContent = elapsed ? elapsed.toFixed(3) + ' 秒' : '—'
-}
-
-// GET returns whole 64-byte packets, exactly one SHA-256 block each.
-// Process them in place so the offline test page needs no full-file copy.
-function testDataSha256() {
-  const state = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-  ])
-  const constants = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-  ])
-  const words = new Uint32Array(64)
-  const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits))
-
-  function update(data) {
-    if (data.byteLength % 64) throw new Error('合成数据包长度无效。')
-    for (let offset = 0; offset < data.byteLength; offset += 64) {
-      for (let i = 0; i < 16; i++) words[i] = data.getUint32(offset + i * 4)
-      for (let i = 16; i < 64; i++) {
-        const x = words[i - 15]
-        const y = words[i - 2]
-        const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3)
-        const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10)
-        words[i] = words[i - 16] + s0 + words[i - 7] + s1
-      }
-      let a = state[0], b = state[1], c = state[2], d = state[3]
-      let e = state[4], f = state[5], g = state[6], h = state[7]
-      for (let i = 0; i < 64; i++) {
-        const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
-        const choose = (e & f) ^ (~e & g)
-        const t1 = h + sum1 + choose + constants[i] + words[i]
-        const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
-        const majority = (a & b) ^ (a & c) ^ (b & c)
-        h = g
-        g = f
-        f = e
-        e = (d + t1) >>> 0
-        d = c
-        c = b
-        b = a
-        a = (t1 + sum0 + majority) >>> 0
-      }
-      state[0] += a
-      state[1] += b
-      state[2] += c
-      state[3] += d
-      state[4] += e
-      state[5] += f
-      state[6] += g
-      state[7] += h
-    }
-  }
-
-  function finish(byteLength) {
-    const padding = new DataView(new ArrayBuffer(64))
-    padding.setUint8(0, 0x80)
-    padding.setBigUint64(56, BigInt(byteLength) * 8n)
-    update(padding)
-    return Array.from(state, word => word.toString(16).padStart(8, '0')).join('')
-  }
-  return { update, finish }
-}
-
-async function recordingInfo(device) {
-  const { status, data } = await timed(device.transferIn(1, 64))
-  if (status !== 'ok' || data?.byteLength !== 64 || data.getUint32(0) !== 0x52445831) {
-    throw new Error('录音响应头无效，请确认固件版本。')
-  }
-  const error = data.getUint32(4, true)
-  if (error === 1) throw new Error('没有已保存的录音，请先录音并正常停止。')
-  if (error === 2) throw new Error('存储正忙，请结束录音或其他传输后再试。')
-  if (error) throw new Error('无法读取 SD0 录音，请检查串口日志。')
-  const sn = data.getUint32(8, true)
-  const size = data.getUint32(12, true)
-  if (!sn || !size) throw new Error('录音序号或长度无效。')
-  return { sn, size, crc: data.getUint32(16, true) }
-}
-
-async function prepareRecording() {
-  if (!navigator.storage?.getDirectory) {
-    throw new Error('录音接收需要浏览器临时文件支持，请使用新版 Chrome。')
-  }
-  const directory = await navigator.storage.getDirectory()
-  if (typeof directory.keys === 'function') {
-    for await (const entryName of directory.keys()) {
-      if (entryName.startsWith('t2622-') && entryName.endsWith('.tmp')) {
-        try {
-          await directory.removeEntry(entryName)
-        } catch {
-          // Ignore entries already gone or held by another tab.
-        }
-      }
-    }
-  }
-  const name = 't2622-' + crypto.randomUUID() + '.tmp'
-  const handle = await directory.getFileHandle(name, { create: true })
-  if (typeof handle.createWritable !== 'function') {
-    try {
-      await directory.removeEntry(name)
-    } catch {
-      // Ignore cleanup errors when writable streams are unavailable.
-    }
-    throw new Error('录音接收需要浏览器临时文件写入支持，请使用 Chrome 109 或更高版本。')
-  }
-  temporaryRecording = { directory, name, handle }
-  temporaryRecording.writer = await handle.createWritable()
-  return temporaryRecording
-}
-
-async function discardRecording() {
-  if (save.hasAttribute('href')) URL.revokeObjectURL(save.href)
-  save.removeAttribute('href')
-  save.hidden = true
-  const temp = temporaryRecording
-  temporaryRecording = null
-  if (!temp) return
-  if (temp.writer) {
-    try {
-      await temp.writer.abort()
-    } catch {
-      // Failed writes can already have closed the stream.
-    }
-  }
-  try {
-    await temp.directory.removeEntry(temp.name)
-  } catch (error) {
-    if (error.name !== 'NotFoundError') console.warn('录音临时文件清理失败', error)
-  }
-}
-
-async function download(device, recording) {
-  // Prepare storage before REC starts the device's 15-second idle timer.
-  const temp = recording ? await prepareRecording() : null
-  const buffer = recording ? new Uint8Array(8 * transferSize) : null
-  const sha = recording ? null : testDataSha256()
-  let buffered = 0
-  let crc = 0xffffffff
-  const command = recording ? 'REC\n' : 'GET\n'
-  report(recording ? '正在读取录音信息。' : '正在请求合成数据。')
-  const start = performance.now()
-  const sent = await timed(device.transferOut(1, new TextEncoder().encode(command)))
-  if (sent.status !== 'ok' || sent.bytesWritten !== 4) {
-    throw new Error('命令发送失败，状态 ' + sent.status)
-  }
-  const info = recording ? await recordingInfo(device) : { size: 14400000 }
-  const ready = performance.now()
-  if (recording) file.textContent = '录音 SN ' + info.sn
-  progress.max = info.size
-  total.textContent = '/ ' + format.format(info.size) + ' 字节'
-  let received = 0
-  report('正在读取 EP1 IN，请保持页面在前台。')
-  let lastUpdate = start
-  try {
-    while (received < info.size) {
-      const size = Math.min(transferSize, info.size - received, recording ? buffer.length - buffered : transferSize)
-      const reply = await timed(device.transferIn(1, size))
-      const data = reply.data
-      if (reply.status !== 'ok' || !data?.byteLength || data.byteLength > size ||
-          (data.byteLength !== size && data.byteLength % 64 !== 0)) {
-        throw new Error('读取异常，状态 ' + reply.status + '，长度 ' + (data?.byteLength ?? 0))
-      }
-      received += data.byteLength
-      if (recording) {
-        buffer.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), buffered)
-        buffered += data.byteLength
-        if (buffered === buffer.length || received === info.size) {
-          const batch = buffer.subarray(0, buffered)
-          crc = updateCrc32(crc, batch)
-          // Do not issue another IN or reuse the batch until storage accepts it.
-          await temp.writer.write(batch)
-          buffered = 0
-        }
-      } else {
-        sha.update(data)
-      }
-      const now = performance.now()
-      if (now - lastUpdate >= 200) {
-        showProgress(received, (now - start) / 1000)
-        lastUpdate = now
-      }
-    }
-  } finally {
-    showProgress(received, (performance.now() - start) / 1000)
-  }
-
-  if (recording) {
-    crc = (crc ^ 0xffffffff) >>> 0
-    const hex = value => value.toString(16).padStart(8, '0')
-    if (crc !== info.crc) {
-      throw new Error('CRC32 校验失败，接收值 ' + hex(crc) + '，录音索引值 ' + hex(info.crc))
-    }
-    await temp.writer.close()
-    temp.writer = null
-    const saved = await temp.handle.getFile()
-    if (saved.size !== info.size) throw new Error('临时文件长度与录音长度不符。')
-    const verified = performance.now()
-    const seconds = (verified - start) / 1000
-    digest.textContent = 'CRC32 ' + hex(crc) + ' · 响应头 ' + Math.round(ready - start) +
-      ' ms · 含校验 ' + seconds.toFixed(3) + ' 秒，' + format.format(Math.round(received / seconds)) + ' B/s'
-    digest.hidden = false
-    save.href = URL.createObjectURL(saved)
-    save.download = 'record-' + info.sn + '.raw'
-    save.textContent = '保存 ' + save.download
-    save.hidden = false
-    report('录音接收完成，CRC32 校验通过。', 'pass')
-    return
-  }
-  const actual = sha.finish(received)
-  digest.textContent = 'SHA-256 ' + actual
-  digest.hidden = false
-  if (actual !== expected) {
-    throw new Error('校验失败，收到的数据与测试文件不符。')
-  }
-  report('接收完成，SHA-256 校验通过。', 'pass')
-}
-
-async function run(recording) {
-  button.disabled = true
-  record.disabled = true
-  const cleanup = discardRecording()
-  file.textContent = recording ? '最新录音' : '合成数据'
-  total.textContent = '字节'
-  digest.hidden = true
-  showProgress(0, 0)
-  let device
-  try {
-    report('请选择耳机并允许 USB 访问。')
-    device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
-    await cleanup
-    report('正在打开设备')
-    await device.open()
-    if (!device.configuration) await device.selectConfiguration(1)
-
-    const interfaces = device.configuration.interfaces
-    const vendor = interfaces.find(matchesVendor)
-    if (!vendor) {
-      const ecm = interfaces.some(({ alternate }) =>
-        alternate.interfaceClass === 2 && alternate.interfaceSubclass === 6)
-      report((ecm ? '检测到 ECM 网卡。' : '') + '请切换到含 FF/26/01 和 EP1 双向 Bulk 的测试固件。', 'error')
-      return
-    }
-    report('正在申请 Vendor 接口 ' + vendor.interfaceNumber)
-    await device.claimInterface(vendor.interfaceNumber)
-    await download(device, recording)
-  } catch (error) {
-    await discardRecording()
-    if (error.name === 'QuotaExceededError') {
-      report('浏览器临时空间不足，请释放存储空间后重试。', 'error')
-    } else {
-      report(error.name === 'Error' ? error.message : error.name + ' ' + error.message, 'error')
-    }
-  } finally {
-    if (device?.opened) {
-      try {
-        await device.close()
-      } catch (error) {
-        report(statusLine.textContent + ' 关闭设备失败 ' + error.message, 'error')
-      }
-    }
-    button.disabled = false
-    record.disabled = false
-  }
-}
-
-record.onclick = () => run(true)
-button.onclick = () => run(false)
-window.addEventListener('pagehide', event => {
-  if (!event.persisted) discardRecording()
-})
-
-if (!window.isSecureContext) {
-  report('请通过 HTTPS 或本机的 http://127.0.0.1 打开测试页。', 'error')
-} else if (!navigator.usb) {
-  report('当前浏览器未提供 WebUSB。请使用支持 WebUSB 的 Chrome。', 'error')
-} else {
-  report('WebUSB 可用。耳机切换到 BULK 模式后即可开始。')
-  button.disabled = false
-  record.disabled = false
-}
 </script>
 </body>
 </html>
