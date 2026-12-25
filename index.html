@@ -158,7 +158,7 @@
         <div><dt>本次接收用时</dt><dd id="elapsed">—</dd></div>
       </dl>
       <p id="checksum"></p>
-      <p class="hint" id="wireHint" hidden>播放中也可选择有线快传。切换 USB 时请短暂停播，切换后可边播边传。通话和录音会中断下载。</p>
+      <p class="hint" id="wireHint" hidden>播放中也可选择有线快传。若当前处于普通 USB 布局，首次切换需短暂停播；已常驻 Bulk 布局时可直接边播边传。通话和录音会中断下载。</p>
       <div class="actions">
         <button id="start">开始下载</button>
         <button id="wired" class="secondary" hidden>有线快传</button>
@@ -224,14 +224,26 @@ async function timed(transfer, ms = 15000) {
 }
 
 function matchesVendor(iface) {
-  const alt = iface.alternate
-  if (alt.alternateSetting !== 0 || alt.interfaceClass !== 0xff ||
+  const alt = iface.alternate ?? iface.alternates?.[0]
+  if (!alt || alt.alternateSetting !== 0 || alt.interfaceClass !== 0xff ||
       alt.interfaceSubclass !== 0x26 || alt.interfaceProtocol !== 1) {
     return false
   }
   return ['in', 'out'].every(direction => alt.endpoints.some(ep =>
     ep.direction === direction && ep.type === 'bulk' &&
     ep.endpointNumber === 1 && ep.packetSize === 64))
+}
+
+async function findAuthorizedUsb() {
+  if (!navigator.usb?.getDevices) return null
+  try {
+    const devices = await navigator.usb.getDevices()
+    const matches = devices.filter(device => device.vendorId === 0x3654 &&
+      device.configurations?.some(cfg => cfg.interfaces.some(matchesVendor)))
+    return matches.length === 1 ? matches[0] : null
+  } catch {
+    return null
+  }
 }
 
 // IKKO 固件 · 录音同步
@@ -599,6 +611,7 @@ class UsbBulk {
     if (this.cancelled) return
     if (caps.phase === 9) throw new Error(wirePhase[9])
     if (caps.body[0] !== 1 || (caps.body[1] & 7) !== 7) throw new Error('固件不支持此版本有线快传')
+    this.resident = caps.body[3] === 1
     const entered = await this.control(wireCommand.enter, this.share)
     if (!entered.batch || entered.body.length !== 16) throw wireFailure(2)
     this.batch = entered.batch
@@ -610,17 +623,26 @@ class UsbBulk {
       throw new Error('等待停播超时，请暂停音乐后重试，或用 BLE 继续下载')
     }
     if (state.phase !== 3) throw wireFailure(state.reason || 6)
-    status(`USB 已切换，可以恢复播放。请在 60 秒内授权并下载 ${this.queue.length} 条录音。`)
   }
 
-  async bind() {
-    this.device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
-    if (this.client.closed) throw new Error('蓝牙已断开')
-    await timed(this.device.open())
-    if (!this.device.configuration) await timed(this.device.selectConfiguration(1))
-    const vendor = this.device.configuration.interfaces.find(matchesVendor)
+  async openUsb(device) {
+    await timed(device.open())
+    if (!device.configuration) await timed(device.selectConfiguration(1))
+    const vendor = device.configuration.interfaces.find(matchesVendor)
     if (!vendor) throw new Error('未找到 FF/26/01 接口，请选择已进入有线批次的耳机')
-    await timed(this.device.claimInterface(vendor.interfaceNumber))
+    await timed(device.claimInterface(vendor.interfaceNumber))
+    this.interfaceNumber = vendor.interfaceNumber
+    return vendor
+  }
+
+  async bind(reused = false) {
+    if (!reused) {
+      this.device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
+      if (this.client.closed) throw new Error('蓝牙已断开')
+      await this.openUsb(this.device)
+    } else if (this.client.closed) {
+      throw new Error('蓝牙已断开')
+    }
     const state = await this.control(wireCommand.status)
     if (state.phase !== 3) throw wireFailure(state.reason || 3)
 
@@ -639,7 +661,7 @@ class UsbBulk {
     raw.fill(0)
     await this.send(1, salt)
     await this.decodeFrame(await this.readWire(frameOverhead), 0x81)
-    log(`USB 批次 ${this.batch} 已绑定 · 接口 ${vendor.interfaceNumber}`)
+    log(`USB 批次 ${this.batch} 已绑定 · 接口 ${this.interfaceNumber}`)
   }
 
   async send(type, body, file) {
@@ -790,7 +812,7 @@ class UsbBulk {
     try {
       if (this.batch && !this.client.closed) {
         const state = await this.control(wireCommand.leave)
-        if (state.phase === 7) log('已撤销有线批次，音频空闲后恢复普通布局')
+        if (state.phase === 7) log('已撤销有线批次，等待设备释放本次传输资源')
       }
     } finally {
       await this.closeDevice()
@@ -1318,6 +1340,30 @@ async function prepareWired(all) {
       status('已取消有线快传')
       return
     }
+    const existing = await findAuthorizedUsb()
+    if (existing && !wired.cancelled && !session.closed) {
+      try {
+        status('已复用本机 USB 授权，正在绑定有线通道…')
+        await wired.openUsb(existing)
+        wired.device = existing
+      } catch (error) {
+        log(`复用已授权 USB 失败（${error.name || error.message}），转为手动授权`)
+        if (existing.opened) await existing.close().catch(() => {})
+        wired.device = null
+      }
+    }
+    if (wired.cancelled) {
+      await leaveWired()
+      status('已取消有线快传')
+      return
+    }
+    if (wired.device) {
+      await runWired(true)
+      return
+    }
+    status(wired.resident
+      ? `有线通道已就绪，请在 60 秒内授权并下载 ${wired.queue.length} 条录音。`
+      : `USB 已切换，可以恢复播放。请在 60 秒内授权并下载 ${wired.queue.length} 条录音。`)
     wired.expiry = setTimeout(() => operate(async () => {
       await leaveWired()
       status('等待 USB 授权超时，可重新申请或通过 BLE 继续下载')
@@ -1328,13 +1374,13 @@ async function prepareWired(all) {
   }
 }
 
-async function runWired() {
+async function runWired(reused = false) {
   const channel = wired
   clearTimeout(channel.expiry)
   channel.running = true
   controls()
   try {
-    await channel.bind()
+    await channel.bind(reused)
     for (const key of channel.queue) {
       const entry = entries.find(item => item.key === key)
       if (!entry) throw new Error('录音清单已变化，请刷新后重新选择')
@@ -1384,7 +1430,7 @@ $('refresh').onclick = () => operate(refresh)
 $('start').onclick = () => operate(download)
 $('wired').onclick = () => operate(() => prepareWired(false))
 $('wiredAll').onclick = () => operate(() => prepareWired(true))
-$('authorize').onclick = () => operate(runWired)
+$('authorize').onclick = () => operate(() => runWired(false))
 $('leave').onclick = () => {
   if (!wired) return
   if (busy) wired.cancelled = true
