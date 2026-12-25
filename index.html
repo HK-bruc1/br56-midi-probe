@@ -643,30 +643,23 @@ class UsbBulk {
     if (result.status !== 'ok' || result.bytesWritten !== packet.length) throw wireFailure(7)
   }
 
-  async readIn(length, stats) {
-    const start = performance.now()
+  async readIn(length) {
     const { status, data } = await timed(this.device.transferIn(1, length))
     if (status !== 'ok' || !data?.byteLength || data.byteLength > length) throw wireFailure(6)
-    if (stats) {
-      if (stats.calls) stats.gapMs += start - stats.last
-      stats.calls++
-      stats.last = performance.now()
-      stats.inMs += stats.last - start
-    }
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
   }
 
-  async readWire(length, signal, stats, decoding) {
+  async readWire(length, signal, decoding) {
     // 始终只有一个 IN 在途。上一组校验失败时，当前 IN 的结果作废，停止补读。
     signal?.throwIfAborted()
-    const [first] = await Promise.all([this.readIn(length, stats), decoding])
+    const [first] = await Promise.all([this.readIn(length), decoding])
     if (first.length === length) return first
     const wire = new Uint8Array(length)
     wire.set(first)
     let at = first.length
     while (at < length) {
       signal?.throwIfAborted()
-      const part = await this.readIn(length - at, stats)
+      const part = await this.readIn(length - at)
       wire.set(part, at)
       at += part.length
     }
@@ -714,15 +707,11 @@ class UsbBulk {
     const grant = await this.control(wireCommand.grant, body)
     if (!grant.id || grant.body.length !== 16) throw wireFailure(4)
     const file = { sn: entry.sn, size: entry.size, crc: entry.crc, id: grant.id, offset }
-    const stats = { calls: 0, inMs: 0, gapMs: 0, last: 0 }
     log(`USB 读取 ${file.id} · SN ${file.sn} · ${offset} B`)
     const abort = () => this.closeDevice()
     signal.addEventListener('abort', abort)
     const stop = async () => {
       signal.removeEventListener('abort', abort)
-      if (stats.calls) {
-        log(`USB 读取 ${file.id} · 数据 IN ${stats.calls} 次 · 等待 ${Math.round(stats.inMs)} ms · 请求间隔合计 ${Math.round(stats.gapMs)} ms`)
-      }
       if (this.client.closed) return
       // 已收齐时让设备处理末帧完成事件，STOP 仅用于撤销未完成的读取。
       const complete = file.offset === file.size
@@ -761,7 +750,7 @@ class UsbBulk {
         for (let i = 0; i < bytes.length; i += inPayload) {
           const group = bytes.subarray(i, i + inPayload)
           const length = group.length + Math.ceil(group.length / framePayload) * frameOverhead
-          const wire = await this.readWire(length, signal, stats, decoding)
+          const wire = await this.readWire(length, signal, decoding)
           signal.throwIfAborted()
           decoding = this.decodeGroup(wire, file, start + i, group)
         }
@@ -1207,8 +1196,6 @@ async function receiveFile(channel, entry, run, disk) {
   progress(entry, base)
   const start = performance.now()
   let read
-  let writes = 0
-  let writeMs = 0
   try {
     if (base < entry.size) {
       status(`SN ${entry.sn} 从 ${base} B 开始，请保持页面在前台`)
@@ -1225,22 +1212,14 @@ async function receiveFile(channel, entry, run, disk) {
         throw new Error('录音数据位置或长度错误，请从已保存的断点续传')
       }
       const elapsed = (performance.now() - start) / 1000
-      if (offset === base) log(`SN ${entry.sn} 首块 ${bytes.length} B · ${Math.round(elapsed * 1000)} ms`)
       progress(entry, offset + bytes.length, base, elapsed)
-      const beforeWrite = performance.now()
       await disk.append(bytes)
-      writeMs += performance.now() - beforeWrite
-      writes++
       updateRow(entry)
       progress(entry, entry.offset, base, elapsed)
     }
   } finally {
     run.finishing = true
     controls()
-    if (writes) {
-      const action = entry.parts ? '缓存' : '写入回读'
-      log(`SN ${entry.sn} · ${action} ${writes} 次 · 合计 ${Math.round(writeMs)} ms · 断点 ${entry.offset} B`)
-    }
     await read?.stop()
   }
   if (signal.aborted) return
