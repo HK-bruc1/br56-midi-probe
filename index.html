@@ -158,7 +158,7 @@
         <div><dt>本次接收用时</dt><dd id="elapsed">—</dd></div>
       </dl>
       <p id="checksum"></p>
-      <p class="hint" id="wireHint" hidden>切换有线快传时耳机会重新连接 USB。请先暂停播放，通话和录音会中断下载。</p>
+      <p class="hint" id="wireHint" hidden>播放中也可选择有线快传。切换 USB 时请短暂停播，切换后可边播边传。通话和录音会中断下载。</p>
       <div class="actions">
         <button id="start">开始下载</button>
         <button id="wired" class="secondary" hidden>有线快传</button>
@@ -570,28 +570,47 @@ class UsbBulk {
     return { batch, phase, reason: reply[7], id: view.getUint32(16, true), body: reply.subarray(20) }
   }
 
+  async waitForLayout(op, waitingPhases) {
+    const deadline = performance.now() + 42000
+    let state = await this.control(op)
+    while (!this.cancelled && waitingPhases.includes(state.phase)) {
+      if (performance.now() >= deadline) throw new Error('等待 USB 切换超时，可重试或用 BLE 继续下载')
+      const activity = (state.phase === 1 || state.phase === 7) ? state.body[2] : 0
+      let message = wirePhase[state.phase] + '…'
+      if (activity === 1) {
+        message = state.phase === 7
+          ? '已选择有线快传。请暂停音乐，耳机恢复普通 USB 后会自动进入本次快传。'
+          : '已选择有线快传。请在 30 秒内暂停音乐，耳机会自动切换。'
+      } else if (activity) {
+        const reason = ['', '播放', '麦克风开启', '通话', '录音', '升级', '存储占用'][activity]
+        if (reason) message = '等待设备空闲 · ' + reason
+      }
+      if ($('message').textContent !== message) status(message)
+      await delay(300)
+      if (this.cancelled) break
+      state = await this.control(op)
+    }
+    return state
+  }
+
   async enter() {
-    const caps = await this.control(wireCommand.caps)
+    // 上一批可能因播放延后恢复。只查询布局，等恢复普通模式后再申请自己的批次。
+    const caps = await this.waitForLayout(wireCommand.caps, [7, 8])
+    if (this.cancelled) return
     if (caps.phase === 9) throw new Error(wirePhase[9])
     if (caps.body[0] !== 1 || (caps.body[1] & 7) !== 7) throw new Error('固件不支持此版本有线快传')
-    if (this.cancelled) return
     const entered = await this.control(wireCommand.enter, this.share)
     if (!entered.batch || entered.body.length !== 16) throw wireFailure(2)
     this.batch = entered.batch
     this.nonce = entered.body
-    const deadline = performance.now() + 42000
-    while (!this.cancelled && performance.now() < deadline) {
-      const state = await this.control(wireCommand.status)
-      if (state.phase === 3) {
-        status(`有线批次 ${this.batch} 已配置，请在 60 秒内授权并下载 ${this.queue.length} 条录音`)
-        return
-      }
-      if (![1, 2].includes(state.phase)) throw wireFailure(state.reason || 6)
-      const activity = ['', '播放', '麦克风开启', '通话', '录音', '升级', '存储占用'][state.body[2]]
-      status(activity ? '等待设备空闲 · ' + activity : wirePhase[state.phase] + '…')
-      await delay(300)
+    if (this.cancelled) return
+    const state = await this.waitForLayout(wireCommand.status, [1, 2])
+    if (this.cancelled) return
+    if (state.reason === 10 && state.body[2] === 1) {
+      throw new Error('等待停播超时，请暂停音乐后重试，或用 BLE 继续下载')
     }
-    if (!this.cancelled) throw wireFailure(10)
+    if (state.phase !== 3) throw wireFailure(state.reason || 6)
+    status(`USB 已切换，可以恢复播放。请在 60 秒内授权并下载 ${this.queue.length} 条录音。`)
   }
 
   async bind() {
@@ -1052,6 +1071,7 @@ function controls() {
   $('wired').disabled = $('wiredAll').disabled = busy
   $('authorize').hidden = !wired || busy
   $('leave').hidden = !wired || !!wired.running
+  $('leave').textContent = busy ? '取消等待' : '退出有线快传'
   $('start').hidden = active || !!wired || !$('export').hidden
   $('start').disabled = busy
   $('start').textContent = selected.offset === selected.size ? '校验并导出'
@@ -1366,6 +1386,7 @@ $('wired').onclick = () => operate(() => prepareWired(false))
 $('wiredAll').onclick = () => operate(() => prepareWired(true))
 $('authorize').onclick = () => operate(runWired)
 $('leave').onclick = () => {
+  if (!wired) return
   if (busy) wired.cancelled = true
   else operate(async () => {
     await leaveWired()
