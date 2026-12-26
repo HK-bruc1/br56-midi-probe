@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'; connect-src http://192.168.77.1 http://192.168.77.1:*; base-uri 'none'; form-action 'none'">
   <title>T2622 · 录音同步</title>
   <style>
     * { box-sizing: border-box; }
@@ -49,9 +49,9 @@
     }
     .fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin-top: 16px; }
     label { font-size: 14px; font-weight: 600; min-width: 0; }
-    input {
+    input, select {
       width: 100%; margin: 6px 0; padding: 11px; border: 1px solid #b9ccca; border-radius: 9px;
-      font: 16px/1.4 Inter, "Microsoft YaHei", sans-serif; color: var(--ink);
+      font: 16px/1.4 Inter, "Microsoft YaHei", sans-serif; color: var(--ink); background: white;
     }
     :focus-visible { outline: 3px solid #379c8e; outline-offset: 3px; }
     button, .download {
@@ -135,7 +135,14 @@
         <label>V23 鉴权载荷<input type="password" id="payload" placeholder="64 个十六进制字符" autocomplete="off"
           autocapitalize="off" spellcheck="false" aria-describedby="payloadHelp"></label>
       </div>
-      <p class="hint" id="payloadHelp">请使用 APP SDK 为本次联调生成的载荷。改过蓝牙名可清空前缀。</p>
+      <div class="fields">
+        <label>传输模式<select id="mode">
+          <option value="bulk">Android 有线 (Bulk · ostype#0)</option>
+          <option value="ecm">iOS 有线 (ECM HTTP · ostype#1)</option>
+        </select></label>
+        <label id="ecmHostWrap" hidden>ECM 服务地址<input id="ecmHost" value="http://192.168.77.1" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <p class="hint" id="payloadHelp">请使用 APP SDK 为本次联调生成的载荷。改过蓝牙名可清空前缀。ECM 模式需通过 http://localhost 或支持 cdc_ether 的主机访问 192.168.77.1。</p>
       <button id="connect">连接并读取清单</button>
     </div>
     <div id="connected" hidden>
@@ -335,7 +342,7 @@ class RdxBle {
     device.addEventListener('gattserverdisconnected', this.onLost)
   }
 
-  async connect(frame) {
+  async connect(frame, osType = 0) {
     const server = await this.device.gatt.connect()
     const service = await server.getPrimaryService(uuid.service)
     const identity = await service.getCharacteristic(uuid.identity)
@@ -351,10 +358,11 @@ class RdxBle {
       if (text.startsWith('*DEV#appkey#')) throw new Error('设备拒绝鉴权，请核对联调凭据')
     })
     frame.fill(0)
-    await this.exchange('ostype', '*APP#ostype#0#', bytes => {
+    await this.exchange('ostype', `*APP#ostype#${osType}#`, bytes => {
       if (decode.decode(bytes) === '*DEV#ostype#') return true
     })
-    log('V23 鉴权成功，设备已确认 ostype#0')
+    this.osType = osType
+    log(`V23 鉴权成功，设备已确认 ostype#${osType}`)
   }
 
   close(reason = '蓝牙已断开') {
@@ -533,10 +541,157 @@ function wireFailure(code) {
   return new Error('有线快传 · ' + (wireError[code] || `错误 ${code}`))
 }
 
-class UsbBulk {
-  constructor(client, queue) {
+// 两种通道只负责请求收发和资源释放。每次读取最多返回调用方要求的字节数。
+class WebUsbChannel {
+  label = 'USB'
+  requiredCaps = 0x07
+
+  async open(device) {
+    try {
+      await timed(device.open())
+      if (!device.configuration) await timed(device.selectConfiguration(1))
+      const vendor = device.configuration.interfaces.find(matchesVendor)
+      if (!vendor) throw new Error('未找到 FF/26/01 接口，请选择已进入有线批次的耳机')
+      await timed(device.claimInterface(vendor.interfaceNumber))
+      this.device = device
+      this.endpoint = `接口 ${vendor.interfaceNumber}`
+    } catch (error) {
+      if (device.opened) await device.close().catch(() => {})
+      throw error
+    }
+  }
+
+  async authorize() {
+    if (!this.device) {
+      const device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
+      await this.open(device)
+    }
+  }
+
+  async send(packet) {
+    const result = await timed(this.device.transferOut(1, packet))
+    if (result.status !== 'ok' || result.bytesWritten !== packet.length) throw wireFailure(7)
+  }
+
+  async bind(packet) {
+    await this.send(packet)
+    return readWire(this, frameOverhead)
+  }
+
+  openRead(packet) {
+    return this.send(packet)
+  }
+
+  async readChunk(length) {
+    const { status, data } = await timed(this.device.transferIn(1, length))
+    if (status !== 'ok' || !data?.byteLength || data.byteLength > length) throw wireFailure(6)
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  }
+
+  close() {
+    const device = this.device
+    this.device = null
+    if (device?.opened) this.closing = device.close().catch(() => {})
+    return this.closing
+  }
+}
+
+class EcmHttpChannel {
+  label = 'ECM'
+  requiredCaps = 0x0e
+
+  constructor(origin) {
+    this.endpoint = origin
+  }
+
+  async bind(packet, cancelled) {
+    const deadline = performance.now() + 10000
+    while (!cancelled()) {
+      const request = new AbortController()
+      let response
+      try {
+        response = await timed(fetch(this.endpoint + '/v1/bind', {
+          method: 'POST', body: packet, signal: request.signal
+        }), 4000)
+      } catch (error) {
+        request.abort()
+        if (performance.now() >= deadline) throw new Error('连接 ECM HTTP 失败：' + error.message)
+        await delay(300)
+        continue
+      }
+      try {
+        if (!response.ok) throw new Error(`ECM 绑定失败 · HTTP ${response.status}`)
+        return new Uint8Array(await timed(response.arrayBuffer()))
+      } catch (error) {
+        request.abort()
+        throw error
+      }
+    }
+    throw new Error('已取消绑定')
+  }
+
+  async openRead(packet) {
+    const request = new AbortController()
+    this.request = request
+    const response = await timed(fetch(this.endpoint + '/v1/read', {
+      method: 'POST', body: packet, signal: request.signal
+    }))
+    request.signal.throwIfAborted()
+    if (!response.ok) throw new Error(`ECM HTTP 读取失败 · HTTP ${response.status}`)
+    if (!response.body) throw new Error('浏览器不支持流式读取响应')
+    this.reader = response.body.getReader()
+    this.pending = new Uint8Array(0)
+  }
+
+  async readChunk(length) {
+    if (!this.pending.length) {
+      const { value, done } = await timed(this.reader.read())
+      if (done || !value?.byteLength) throw wireFailure(6)
+      this.pending = value
+    }
+    const bytes = this.pending.subarray(0, length)
+    this.pending = this.pending.subarray(bytes.length)
+    return bytes
+  }
+
+  releaseRead(complete) {
+    const { request, reader } = this
+    this.request = this.reader = this.pending = null
+    if (complete) {
+      reader?.releaseLock()
+    } else {
+      request?.abort()
+      return reader?.cancel().catch(() => {})
+    }
+  }
+
+  close() {
+    return this.releaseRead(false)
+  }
+}
+
+// 只允许一个在途读取，和上一组解密并行。短包继续补读，跨帧余量由通道保管。
+async function readWire(channel, length, signal, decoding) {
+  signal?.throwIfAborted()
+  const [first] = await Promise.all([channel.readChunk(length), decoding])
+  if (first.length === length) return first
+  const wire = new Uint8Array(length)
+  wire.set(first)
+  let at = first.length
+  while (at < length) {
+    signal?.throwIfAborted()
+    const part = await channel.readChunk(length - at)
+    wire.set(part, at)
+    at += part.length
+  }
+  return wire
+}
+
+class WiredSession {
+  constructor(client, queue, transport) {
     this.client = client
     this.queue = queue
+    this.transport = transport
     this.batch = 0
     this.share = crypto.getRandomValues(new Uint8Array(32))
   }
@@ -610,7 +765,10 @@ class UsbBulk {
     const caps = await this.waitForLayout(wireCommand.caps, [7, 8])
     if (this.cancelled) return
     if (caps.phase === 9) throw new Error(wirePhase[9])
-    if (caps.body[0] !== 1 || (caps.body[1] & 7) !== 7) throw new Error('固件不支持此版本有线快传')
+    const required = this.transport.requiredCaps
+    if (caps.body[0] !== 1 || (caps.body[1] & required) !== required) {
+      throw new Error(`固件不支持此版本 ${this.transport.label} 有线快传`)
+    }
     this.resident = caps.body[3] === 1
     const entered = await this.control(wireCommand.enter, this.share)
     if (!entered.batch || entered.body.length !== 16) throw wireFailure(2)
@@ -625,28 +783,7 @@ class UsbBulk {
     if (state.phase !== 3) throw wireFailure(state.reason || 6)
   }
 
-  async openUsb(device) {
-    await timed(device.open())
-    if (!device.configuration) await timed(device.selectConfiguration(1))
-    const vendor = device.configuration.interfaces.find(matchesVendor)
-    if (!vendor) throw new Error('未找到 FF/26/01 接口，请选择已进入有线批次的耳机')
-    await timed(device.claimInterface(vendor.interfaceNumber))
-    this.interfaceNumber = vendor.interfaceNumber
-    return vendor
-  }
-
-  async bind(reused = false) {
-    if (!reused) {
-      this.device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x3654 }] })
-      if (this.client.closed) throw new Error('蓝牙已断开')
-      await this.openUsb(this.device)
-    } else if (this.client.closed) {
-      throw new Error('蓝牙已断开')
-    }
-    const state = await this.control(wireCommand.status)
-    if (state.phase !== 3) throw wireFailure(state.reason || 3)
-
-    const salt = crypto.getRandomValues(new Uint8Array(32))
+  async deriveKeys(salt) {
     const info = new Uint8Array(24)
     info.set(encode.encode('T2U1'))
     dataView(info).setUint32(4, this.batch, true)
@@ -659,12 +796,23 @@ class UsbBulk {
     this.mac = await crypto.subtle.importKey('raw', raw.subarray(16),
       { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
     raw.fill(0)
-    await this.send(1, salt)
-    await this.decodeFrame(await this.readWire(frameOverhead), 0x81)
-    log(`USB 批次 ${this.batch} 已绑定 · 接口 ${this.interfaceNumber}`)
   }
 
-  async send(type, body, file) {
+  async bind() {
+    await this.transport.authorize?.()
+    if (this.client.closed) throw new Error('蓝牙已断开')
+    const state = await this.control(wireCommand.status)
+    if (state.phase !== 3) throw wireFailure(state.reason || 3)
+    const salt = crypto.getRandomValues(new Uint8Array(32))
+    await this.deriveKeys(salt)
+    const packet = await this.buildPacket(1, salt)
+    const reply = await this.transport.bind(packet, () => this.cancelled || this.client.closed)
+    if (reply.length !== frameOverhead) throw new Error('有线绑定回包长度错误')
+    await this.decodeFrame(reply, 0x81)
+    log(`${this.transport.label} 批次 ${this.batch} 已绑定 · ${this.transport.endpoint}`)
+  }
+
+  async buildPacket(type, body, file) {
     const packet = new Uint8Array(96)
     const view = dataView(packet)
     packet.set(encode.encode('T2U1'))
@@ -680,31 +828,7 @@ class UsbBulk {
     }
     packet.set(body, 32)
     packet.set(new Uint8Array(await crypto.subtle.sign('HMAC', this.mac, packet.subarray(0, 64))), 64)
-    const result = await timed(this.device.transferOut(1, packet))
-    if (result.status !== 'ok' || result.bytesWritten !== packet.length) throw wireFailure(7)
-  }
-
-  async readIn(length) {
-    const { status, data } = await timed(this.device.transferIn(1, length))
-    if (status !== 'ok' || !data?.byteLength || data.byteLength > length) throw wireFailure(6)
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-  }
-
-  async readWire(length, signal, decoding) {
-    // 始终只有一个 IN 在途。上一组校验失败时，当前 IN 的结果作废，停止补读。
-    signal?.throwIfAborted()
-    const [first] = await Promise.all([this.readIn(length), decoding])
-    if (first.length === length) return first
-    const wire = new Uint8Array(length)
-    wire.set(first)
-    let at = first.length
-    while (at < length) {
-      signal?.throwIfAborted()
-      const part = await this.readIn(length - at)
-      wire.set(part, at)
-      at += part.length
-    }
-    return wire
+    return packet
   }
 
   async decodeFrame(frame, type, file, offset = file?.offset ?? 0) {
@@ -748,14 +872,15 @@ class UsbBulk {
     const grant = await this.control(wireCommand.grant, body)
     if (!grant.id || grant.body.length !== 16) throw wireFailure(4)
     const file = { sn: entry.sn, size: entry.size, crc: entry.crc, id: grant.id, offset }
-    log(`USB 读取 ${file.id} · SN ${file.sn} · ${offset} B`)
-    const abort = () => this.closeDevice()
-    signal.addEventListener('abort', abort)
+    log(`${this.transport.label} 读取 ${file.id} · SN ${file.sn} · ${offset} B`)
+    const abort = () => this.transport.close()
+    signal.addEventListener('abort', abort, { once: true })
     const stop = async () => {
       signal.removeEventListener('abort', abort)
+      const complete = file.offset === file.size
+      await this.transport.releaseRead?.(complete)
       if (this.client.closed) return
       // 已收齐时让设备处理末帧完成事件，STOP 仅用于撤销未完成的读取。
-      const complete = file.offset === file.size
       let state
       if (complete) {
         state = await this.control(wireCommand.status)
@@ -775,8 +900,10 @@ class UsbBulk {
     }
     try {
       signal.throwIfAborted()
-      await this.send(2, grant.body, file)
-      await this.decodeFrame(await this.readWire(frameOverhead, signal), 0x82, file)
+      const packet = await this.buildPacket(2, grant.body, file)
+      signal.throwIfAborted()
+      await this.transport.openRead(packet)
+      await this.decodeFrame(await readWire(this.transport, frameOverhead, signal), 0x82, file)
     } catch (error) {
       await stop()
       throw error
@@ -791,7 +918,7 @@ class UsbBulk {
         for (let i = 0; i < bytes.length; i += inPayload) {
           const group = bytes.subarray(i, i + inPayload)
           const length = group.length + Math.ceil(group.length / framePayload) * frameOverhead
-          const wire = await this.readWire(length, signal, decoding)
+          const wire = await readWire(this.transport, length, signal, decoding)
           signal.throwIfAborted()
           decoding = this.decodeGroup(wire, file, start + i, group)
         }
@@ -803,10 +930,6 @@ class UsbBulk {
     }
   }
 
-  async closeDevice() {
-    if (this.device?.opened) await this.device.close().catch(() => {})
-  }
-
   async leave() {
     this.share.fill(0)
     try {
@@ -815,7 +938,7 @@ class UsbBulk {
         if (state.phase === 7) log('已撤销有线批次，等待设备释放本次传输资源')
       }
     } finally {
-      await this.closeDevice()
+      await this.transport.close()
       this.aes = this.mac = null
     }
   }
@@ -1077,6 +1200,8 @@ function controls() {
   $('connect').disabled = busy
   $('prefix').disabled = busy
   $('payload').disabled = busy
+  $('mode').disabled = busy
+  $('ecmHost').disabled = busy
   $('library').hidden = !ready
   $('refresh').disabled = busy || !!wired
   for (const button of $('items').children) button.disabled = busy || !!wired
@@ -1086,12 +1211,18 @@ function controls() {
   $('pause').hidden = !active
   $('cancel').hidden = !active
   $('pause').disabled = $('cancel').disabled = !!transfer?.controller.signal.aborted || !!transfer?.finishing
-  const usb = navigator.usb?.requestDevice && crypto.subtle && !active && !wired
+  const isEcm = session?.mode === 'ecm'
+  const usb = (isEcm ? !!crypto.subtle : !!(navigator.usb?.requestDevice && crypto.subtle)) && !active && !wired
   $('wired').hidden = !usb || selected.offset === selected.size
   $('wiredAll').hidden = !usb || entries.filter(entry => entry.offset < entry.size).length < 2
   $('wireHint').hidden = $('wired').hidden && $('wiredAll').hidden
+  $('wireHint').textContent = isEcm
+    ? 'ECM HTTP 模式需在音频空闲时切入，期间暂时暂停 HID 线控，传完且空闲后自动恢复普通 USB。通话和录音会中断下载。'
+    : '播放中也可选择有线快传。若当前处于普通 USB 布局，首次切换需短暂停播；已常驻 Bulk 布局时可直接边播边传。通话和录音会中断下载。'
+  $('wired').textContent = isEcm ? 'ECM 有线快传' : '有线快传'
+  $('wiredAll').textContent = isEcm ? 'ECM 下载全部未完成录音' : '有线下载全部未完成录音'
   $('wired').disabled = $('wiredAll').disabled = busy
-  $('authorize').hidden = !wired || busy
+  $('authorize').hidden = !wired || isEcm || busy
   $('leave').hidden = !wired || !!wired.running
   $('leave').textContent = busy ? '取消等待' : '退出有线快传'
   $('start').hidden = active || !!wired || !$('export').hidden
@@ -1200,6 +1331,15 @@ function releaseSession() {
 
 async function connect() {
   const frame = readAuthFrame()
+  const mode = $('mode').value === 'ecm' ? 'ecm' : 'bulk'
+  const osType = mode === 'ecm' ? 1 : 0
+  let ecmOrigin = 'http://192.168.77.1'
+  if (mode === 'ecm') {
+    const rawHost = $('ecmHost').value.trim().replace(/\/+$/, '')
+    const parsed = new URL(rawHost)
+    if (parsed.protocol !== 'http:') throw new Error('ECM 服务地址须以 http:// 开头')
+    ecmOrigin = parsed.origin
+  }
   const namePrefix = $('prefix').value.trim()
   const options = namePrefix ? { filters: [{ namePrefix }] } : { acceptAllDevices: true }
   status('请选择耳机并允许蓝牙访问')
@@ -1207,7 +1347,9 @@ async function connect() {
     const device = await navigator.bluetooth.requestDevice({ ...options, optionalServices: [uuid.service] })
     status('正在连接并验证耳机…')
     session = new RdxBle(device, disconnected)
-    await timed(session.connect(frame))
+    session.mode = mode
+    session.ecmOrigin = ecmOrigin
+    await timed(session.connect(frame, osType))
     if (session.closed) return
     await prepareRecordings(session)
     if (session.closed) return
@@ -1330,35 +1472,39 @@ async function leaveWired() {
 async function prepareWired(all) {
   const queue = all ? [selected, ...entries.filter(item => item !== selected)]
     .filter(item => item.offset < item.size) : [selected]
-  wired = new UsbBulk(session, queue.map(item => item.key))
+  const ecm = session.mode === 'ecm'
+  const transport = ecm ? new EcmHttpChannel(session.ecmOrigin) : new WebUsbChannel()
+  wired = new WiredSession(session, queue.map(item => item.key), transport)
   controls()
   status('正在查询有线快传能力…')
   try {
     await wired.enter()
-    if (wired.cancelled) {
+    if (wired.cancelled || session.closed) {
       await leaveWired()
-      status('已取消有线快传')
+      if (!session.closed) status('已取消有线快传')
+      return
+    }
+    if (ecm) {
+      status('已切入 ECM，正在绑定 HTTP 加密通道…')
+      await runWired()
       return
     }
     const existing = await findAuthorizedUsb()
     if (existing && !wired.cancelled && !session.closed) {
       try {
         status('已复用本机 USB 授权，正在绑定有线通道…')
-        await wired.openUsb(existing)
-        wired.device = existing
+        await transport.open(existing)
       } catch (error) {
         log(`复用已授权 USB 失败（${error.name || error.message}），转为手动授权`)
-        if (existing.opened) await existing.close().catch(() => {})
-        wired.device = null
       }
     }
-    if (wired.cancelled) {
+    if (wired.cancelled || session.closed) {
       await leaveWired()
-      status('已取消有线快传')
+      if (!session.closed) status('已取消有线快传')
       return
     }
-    if (wired.device) {
-      await runWired(true)
+    if (transport.device) {
+      await runWired()
       return
     }
     status(wired.resident
@@ -1374,13 +1520,13 @@ async function prepareWired(all) {
   }
 }
 
-async function runWired(reused = false) {
+async function runWired() {
   const channel = wired
   clearTimeout(channel.expiry)
   channel.running = true
   controls()
   try {
-    await channel.bind(reused)
+    await channel.bind()
     for (const key of channel.queue) {
       const entry = entries.find(item => item.key === key)
       if (!entry) throw new Error('录音清单已变化，请刷新后重新选择')
@@ -1424,13 +1570,16 @@ async function operate(task) {
   }
 }
 
+$('mode').onchange = () => {
+  $('ecmHostWrap').hidden = $('mode').value !== 'ecm'
+}
 $('connect').onclick = () => operate(connect)
 $('disconnect').onclick = () => session?.close()
 $('refresh').onclick = () => operate(refresh)
 $('start').onclick = () => operate(download)
 $('wired').onclick = () => operate(() => prepareWired(false))
 $('wiredAll').onclick = () => operate(() => prepareWired(true))
-$('authorize').onclick = () => operate(() => runWired(false))
+$('authorize').onclick = () => operate(runWired)
 $('leave').onclick = () => {
   if (!wired) return
   if (busy) wired.cancelled = true
